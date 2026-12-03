@@ -84,7 +84,14 @@ const decodeDetect = Schema.decodeUnknownSync(
   }),
 );
 const decodeFailureFile = Schema.decodeUnknownSync(
-  Schema.fromJsonString(Schema.Struct({ executable: Schema.String, mtimeMs: Schema.Number, size: Schema.Number })),
+  Schema.fromJsonString(
+    Schema.Struct({
+      executable: Schema.String,
+      mtimeMs: Schema.Number,
+      size: Schema.Number,
+      recordedAt: Schema.Number,
+    }),
+  ),
 );
 const decodeSeenEnvironment = Schema.decodeUnknownSync(
   Schema.fromJsonString(Schema.Record(Schema.String, Schema.String)),
@@ -412,11 +419,13 @@ async function failureScenario(bundle: string, root: string, sessions: Session[]
   const failed = await failing.send({ op: "start", executable: retryFake }, decodeStart);
   assert.equal(failed.overlay, false, "retry: a failing quickshell gives no overlay");
   const stamp = statSync(retryFake);
+  const recorded = decodeFailureFile(readFileSync(failureFile, "utf8"));
   assert.deepEqual(
-    decodeFailureFile(readFileSync(failureFile, "utf8")),
+    { executable: recorded.executable, mtimeMs: recorded.mtimeMs, size: recorded.size },
     { executable: retryFake, mtimeMs: stamp.mtimeMs, size: stamp.size },
     "the gate failure writes the executable path, mtime and size",
   );
+  assert.ok(Math.abs(Date.now() - recorded.recordedAt) < 60_000, "the gate failure records when it happened");
   assert.equal(
     failing.logLines.filter((line) => line.includes("Quickshell failed. The layer overlay stays off")).length,
     1,
@@ -447,10 +456,23 @@ async function failureScenario(bundle: string, root: string, sessions: Session[]
   );
   assert.equal(existsSync(failureFile), false, "the mismatched file is removed");
   assert.equal(
-    next.logLines.filter((line) => line.includes("does not apply to this Quickshell any more")).length,
+    next.logLines.filter((line) => line.includes("Trying the overlay again")).length,
     1,
     "the ignored file is logged once",
   );
+  const touchedStamp = statSync(retryFake);
+  await writeFile(
+    failureFile,
+    JSON.stringify({
+      executable: retryFake,
+      mtimeMs: touchedStamp.mtimeMs,
+      size: touchedStamp.size,
+      recordedAt: Date.now() - 2 * 24 * 60 * 60 * 1_000,
+    }),
+  );
+  const expired = await detect(next);
+  assert.equal(expired.chosen, true, "a failure older than a day lets layer be chosen again");
+  assert.equal(existsSync(failureFile), false, "the expired file is removed");
   await finishSession(next);
   sessions.pop();
 

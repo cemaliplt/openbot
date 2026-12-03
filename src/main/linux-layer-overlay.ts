@@ -41,6 +41,7 @@ const RESTART_WINDOW_MS = 60_000;
 const MAX_RESTARTS = 3;
 const RESTART_DELAY_MS = 500;
 const KILL_DELAY_MS = 1_500;
+const FAILURE_RETRY_MS = 24 * 60 * 60 * 1_000;
 const BMP_HEADER_SIZE = 124;
 const BMP_FILE_HEADER_SIZE = 14;
 const BYTES_PER_PIXEL = 4;
@@ -77,7 +78,12 @@ const APPIMAGE_VARIABLES = [
 
 const FAILURE_FILE = "layer-overlay-failure.json";
 
-const FailureRecord = Schema.Struct({ executable: Schema.String, mtimeMs: Schema.Finite, size: Schema.Finite });
+const FailureRecord = Schema.Struct({
+  executable: Schema.String,
+  mtimeMs: Schema.Finite,
+  size: Schema.Finite,
+  recordedAt: Schema.Finite,
+});
 const decodeFailure = Schema.decodeUnknownOption(Schema.fromJsonString(FailureRecord));
 const encodeFailure = Schema.encodeSync(Schema.fromJsonString(FailureRecord));
 
@@ -115,10 +121,13 @@ export function layerOverlayFailureRecorded(executable: string): boolean {
     stamp &&
     record.value.executable === executable &&
     record.value.mtimeMs === stamp.mtimeMs &&
-    record.value.size === stamp.size
+    record.value.size === stamp.size &&
+    Date.now() - record.value.recordedAt < FAILURE_RETRY_MS
   )
     return true;
-  logger.info("The recorded Quickshell failure does not apply to this Quickshell any more. Trying the overlay again.");
+  logger.info(
+    "The recorded Quickshell failure is old, unreadable or for another Quickshell. Trying the overlay again.",
+  );
   try {
     rmSync(file, { force: true });
   } catch (error) {
@@ -133,9 +142,12 @@ function recordFailure(executable: string): void {
     logger.warn("The Quickshell failure was not recorded because the executable cannot be read.");
     return;
   }
+  const file = failureFile();
+  const temporaryFile = `${file}.tmp`;
   try {
-    writeFileSync(failureFile(), encodeFailure({ executable, ...stamp }));
-    logger.warn("Quickshell failed. The layer overlay stays off until Quickshell changes.");
+    writeFileSync(temporaryFile, encodeFailure({ executable, ...stamp, recordedAt: Date.now() }));
+    renameSync(temporaryFile, file);
+    logger.warn(`Quickshell failed. The layer overlay stays off for a day or until Quickshell changes (${file}).`);
   } catch (error) {
     logger.warn("Could not record the Quickshell failure:", toLogValue(error));
   }
