@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFileSync, existsSync, readFileSync, statSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -28,6 +28,11 @@ const dir = process.env.QS_FAKE_DIR;
 const mode = fs.readFileSync(path.join(dir, "mode"), "utf8").trim();
 const control = path.join(dir, "control.log");
 fs.appendFileSync(path.join(dir, "starts.log"), process.pid + "\\n");
+const seen = {};
+for (const name of ["QT_QPA_PLATFORM", "QML2_IMPORT_PATH", "QT_PLUGIN_PATH", "LD_LIBRARY_PATH", "APPDIR"]) {
+  if (process.env[name] !== undefined) seen[name] = process.env[name];
+}
+fs.writeFileSync(path.join(dir, "env.json"), JSON.stringify(seen));
 if (mode === "exit") process.exit(1);
 if (mode === "silent") {
   setInterval(() => {}, 1000);
@@ -71,7 +76,18 @@ const decodeAnswer = Schema.decodeUnknownSync(
   Schema.fromJsonString(Schema.Struct({ id: Schema.Number, value: Schema.Unknown })),
 );
 const decodeDetect = Schema.decodeUnknownSync(
-  Schema.Struct({ chosen: Schema.Boolean, kind: Schema.NullOr(Schema.String), support: Schema.NullOr(Schema.String) }),
+  Schema.Struct({
+    chosen: Schema.Boolean,
+    kind: Schema.NullOr(Schema.String),
+    support: Schema.NullOr(Schema.String),
+    relaunch: Schema.Boolean,
+  }),
+);
+const decodeFailureFile = Schema.decodeUnknownSync(
+  Schema.fromJsonString(Schema.Struct({ executable: Schema.String, mtimeMs: Schema.Number, size: Schema.Number })),
+);
+const decodeSeenEnvironment = Schema.decodeUnknownSync(
+  Schema.fromJsonString(Schema.Record(Schema.String, Schema.String)),
 );
 const decodeStart = Schema.decodeUnknownSync(
   Schema.Struct({ overlay: Schema.Boolean, unavailable: Schema.Boolean, elapsedMs: Schema.Number }),
@@ -119,6 +135,10 @@ interface Session {
   logLines: string[];
   runtime: string;
   send: <A>(command: Record<string, string | number | boolean>, decode: (value: unknown) => A) => Promise<A>;
+}
+
+function userDataDirectory(root: string, name: string): string {
+  return join(root, `user-data-${name}`);
 }
 
 function electronPath(): string {
@@ -209,6 +229,7 @@ async function startSession(
   name: string,
   mode: string,
   extra: NodeJS.ProcessEnv = {},
+  userDataName: string = name,
 ): Promise<Session> {
   const fakeDirectory = join(root, `fake-${name}`);
   await mkdir(join(fakeDirectory, "frames"), { recursive: true });
@@ -217,6 +238,8 @@ async function startSession(
   await mkdir(runtime, { recursive: true, mode: 0o700 });
   const environment: NodeJS.ProcessEnv = {
     ...withoutElectronRuntimeFlags(process.env),
+    APPDIR: undefined,
+    APPIMAGE: undefined,
     ...extra,
     PATH: join(root, "bin"),
     XDG_RUNTIME_DIR: runtime,
@@ -233,7 +256,7 @@ async function startSession(
     electronPath(),
     [
       bundle,
-      `--user-data-dir=${join(root, `user-data-${name}`)}`,
+      `--user-data-dir=${userDataDirectory(root, userDataName)}`,
       "--no-sandbox",
       "--ozone-platform=headless",
       "--ozone-override-screen-size=1600,1000",
@@ -322,7 +345,7 @@ async function detectScenario(session: Session, binDirectory: string, emptyDirec
   const layer = await detect(true, "wayland", false, binDirectory);
   assert.deepEqual(
     layer,
-    { chosen: true, kind: "layer", support: "layer" },
+    { chosen: true, kind: "layer", support: "layer", relaunch: false },
     "Hyprland, Wayland and Quickshell choose layer",
   );
   const noSignature = await detect(false, "wayland", false, binDirectory);
@@ -370,6 +393,113 @@ async function gateScenario(
   assert.equal(again.chosen, false, `${name}: a failed start turns the layer choice off`);
   await finishSession(session);
   return result;
+}
+
+async function failureScenario(bundle: string, root: string, sessions: Session[]) {
+  const retryBin = join(root, "bin-retry");
+  const retryFake = join(retryBin, "quickshell");
+  await mkdir(retryBin, { recursive: true });
+  await writeFile(retryFake, `#!${process.execPath}\n${FAKE_QUICKSHELL}`);
+  await chmod(retryFake, 0o755);
+  const userData = userDataDirectory(root, "retry");
+  const failureFile = join(userData, "layer-overlay-failure.json");
+  const marker = join(userData, "dynamic-island-xwayland");
+  const detect = (session: Session) =>
+    session.send({ op: "detect", signature: true, ozone: "wayland", optOut: false, path: retryBin }, decodeDetect);
+
+  const failing = await startSession(bundle, root, "retry-a", "exit", {}, "retry");
+  sessions.push(failing);
+  const failed = await failing.send({ op: "start", executable: retryFake }, decodeStart);
+  assert.equal(failed.overlay, false, "retry: a failing quickshell gives no overlay");
+  const stamp = statSync(retryFake);
+  assert.deepEqual(
+    decodeFailureFile(readFileSync(failureFile, "utf8")),
+    { executable: retryFake, mtimeMs: stamp.mtimeMs, size: stamp.size },
+    "the gate failure writes the executable path, mtime and size",
+  );
+  assert.equal(
+    failing.logLines.filter((line) => line.includes("Quickshell failed. The layer overlay stays off")).length,
+    1,
+    "the recorded failure is logged once",
+  );
+  await finishSession(failing);
+  sessions.pop();
+
+  const next = await startSession(bundle, root, "retry-b", "ok", {}, "retry");
+  sessions.push(next);
+  const skipped = await detect(next);
+  assert.equal(skipped.chosen, false, "the next start does not choose layer with the same executable");
+  assert.equal(skipped.relaunch, false, "without the XWayland marker the re-picked kind is kept");
+  await writeFile(marker, "");
+  await writeFile(join(userData, "above-apps-xwayland-over-launcher"), "");
+  const relaunch = await detect(next);
+  assert.deepEqual(
+    [relaunch.chosen, relaunch.relaunch],
+    [false, true],
+    "with the XWayland marker the start takes the relaunch path",
+  );
+  await utimes(retryFake, new Date(1_000_000_000_000), new Date(1_000_000_000_000));
+  const touched = await detect(next);
+  assert.deepEqual(
+    [touched.chosen, touched.relaunch],
+    [true, false],
+    "a touched executable makes layer chosen again and cancels the relaunch",
+  );
+  assert.equal(existsSync(failureFile), false, "the mismatched file is removed");
+  assert.equal(
+    next.logLines.filter((line) => line.includes("does not apply to this Quickshell any more")).length,
+    1,
+    "the ignored file is logged once",
+  );
+  await finishSession(next);
+  sessions.pop();
+
+  const again = await startSession(bundle, root, "retry-c", "exit", {}, "retry");
+  sessions.push(again);
+  await again.send({ op: "start", executable: retryFake }, decodeStart);
+  assert.equal(existsSync(failureFile), true, "a second failure writes the file again");
+  await finishSession(again);
+  sessions.pop();
+  await writeFile(retryFake, `#!${process.execPath}\n${FAKE_QUICKSHELL}\n`);
+  await chmod(retryFake, 0o755);
+
+  const replaced = await startSession(bundle, root, "retry-d", "ok", {}, "retry");
+  sessions.push(replaced);
+  const afterReplace = await detect(replaced);
+  assert.equal(afterReplace.chosen, true, "a replaced executable is tried again");
+  assert.equal(existsSync(failureFile), false, "the file of the replaced executable is removed");
+  await writeFile(failureFile, "{not json");
+  const afterCorrupt = await detect(replaced);
+  assert.equal(afterCorrupt.chosen, true, "a corrupt file is ignored");
+  assert.equal(existsSync(failureFile), false, "a corrupt file is removed");
+  await writeFile(failureFile, JSON.stringify({ executable: retryFake }));
+  const afterShape = await detect(replaced);
+  assert.equal(afterShape.chosen, true, "a file with the wrong shape is ignored");
+  assert.equal(existsSync(failureFile), false, "a file with the wrong shape is removed");
+  await finishSession(replaced);
+  sessions.pop();
+  return { failed, skipped, relaunch, touched, afterReplace, afterCorrupt, afterShape };
+}
+
+async function environmentScenario(bundle: string, root: string, sessions: Session[], fake: string, appDir: boolean) {
+  const name = appDir ? "env-appdir" : "env-plain";
+  const own = {
+    QT_QPA_PLATFORM: "wayland",
+    QML2_IMPORT_PATH: "/own/qml",
+    QT_PLUGIN_PATH: "/own/plugins",
+    LD_LIBRARY_PATH: "/own/lib",
+  };
+  const session = await startSession(bundle, root, name, "ok", appDir ? { ...own, APPDIR: "/tmp/e2e-appdir" } : own);
+  sessions.push(session);
+  const started = await session.send({ op: "start", executable: fake }, decodeStart);
+  assert.equal(started.overlay, true, `${name}: the overlay starts`);
+  const seen = await until(() => {
+    const file = join(session.fakeDirectory, "env.json");
+    return existsSync(file) && decodeSeenEnvironment(readFileSync(file, "utf8"));
+  }, `${name}: the environment of the fake`);
+  await finishSession(session);
+  sessions.pop();
+  return seen;
 }
 
 async function main(): Promise<void> {
@@ -428,8 +558,11 @@ async function main(): Promise<void> {
     }, "the fake quickshell start");
     assert.ok(firstPid, "the fake quickshell has a pid");
     const frameEntry = await until(
-      () => receivedFrom(main, firstPid).find((entry) => entry.message.msg === "frame"),
-      "a frame message",
+      () =>
+        receivedFrom(main, firstPid).find(
+          (entry) => entry.message.msg === "frame" && entry.message.width === BOX.width,
+        ),
+      "a cropped frame message",
     );
     const names = receivedFrom(main, firstPid).map((entry) => entry.message.msg);
     assert.deepEqual(names.slice(0, MESSAGE_ORDER.length), MESSAGE_ORDER, "the state arrives in protocol order");
@@ -529,6 +662,21 @@ async function main(): Promise<void> {
       }
     }
 
+    const fallback = await failureScenario(bundle, root, sessions);
+    const plainEnvironment = await environmentScenario(bundle, root, sessions, fake, false);
+    assert.deepEqual(
+      plainEnvironment,
+      {
+        QT_QPA_PLATFORM: "wayland",
+        QML2_IMPORT_PATH: "/own/qml",
+        QT_PLUGIN_PATH: "/own/plugins",
+        LD_LIBRARY_PATH: "/own/lib",
+      },
+      "outside an AppImage the user's own Qt and library variables reach quickshell",
+    );
+    const appImageEnvironment = await environmentScenario(bundle, root, sessions, fake, true);
+    assert.deepEqual(appImageEnvironment, {}, "inside an AppImage the AppImage variables are stripped");
+
     const bounce = await startSession(bundle, root, "bounce", "bounce");
     sessions.push(bounce);
     const bounced = await bounce.send({ op: "start", executable: fake }, decodeStart);
@@ -553,7 +701,15 @@ async function main(): Promise<void> {
     await finishSession(bounce);
     sessions.pop();
 
-    const report = { detection, gates, respawns: allStarts.length - 1, passed: true };
+    const report = {
+      detection,
+      gates,
+      fallback,
+      plainEnvironment,
+      appImageEnvironment,
+      respawns: allStarts.length - 1,
+      passed: true,
+    };
     await writeFile(join(OUT, "report.json"), `${JSON.stringify(report, null, 2)}\n`);
     process.stdout.write(`PASS: ${join(OUT, "report.json")}\n`);
   } finally {
@@ -563,7 +719,19 @@ async function main(): Promise<void> {
         await once(session.child);
       }
     }
-    for (const name of ["main", "gate-missing", "gate-exit", "gate-silent", "bounce"]) {
+    for (const name of [
+      "main",
+      "gate-missing",
+      "gate-exit",
+      "gate-silent",
+      "bounce",
+      "env-plain",
+      "env-appdir",
+      "retry-a",
+      "retry-b",
+      "retry-c",
+      "retry-d",
+    ]) {
       for (const pid of fakePids(join(root, `fake-${name}`))) if (alive(pid)) process.kill(pid, "SIGTERM");
     }
     await rm(root, { recursive: true, force: true });

@@ -7,7 +7,12 @@ import {
   layerOverlayUnavailable,
   startLayerOverlay,
 } from "../src/main/linux-layer-overlay";
-import { aboveAppsScreenSupport, aboveAppsWindowKind, layerOverlayChosen } from "../src/main/linux-wayland-output";
+import {
+  aboveAppsScreenSupport,
+  aboveAppsWindowKind,
+  layerOverlayChosen,
+  xWaylandRelaunchForAboveApps,
+} from "../src/main/linux-wayland-output";
 
 const PAGE = `<!doctype html><html><head><style>
 html,body{margin:0;background:transparent}
@@ -56,6 +61,7 @@ function detect(command: Extract<Command, { op: "detect" }>) {
     signature: process.env.HYPRLAND_INSTANCE_SIGNATURE,
     optOut: process.env.OPENBOT_LAYER_OVERLAY,
     path: process.env.PATH,
+    display: process.env.DISPLAY,
     ozone: app.commandLine.getSwitchValue("ozone-platform"),
   };
   if (command.signature) process.env.HYPRLAND_INSTANCE_SIGNATURE = "e2e_layer";
@@ -63,13 +69,17 @@ function detect(command: Extract<Command, { op: "detect" }>) {
   if (command.optOut) process.env.OPENBOT_LAYER_OVERLAY = "0";
   else delete process.env.OPENBOT_LAYER_OVERLAY;
   process.env.PATH = command.path;
+  process.env.DISPLAY = ":99";
   app.commandLine.removeSwitch("ozone-platform");
   app.commandLine.appendSwitch("ozone-platform", command.ozone);
   const result = {
     chosen: layerOverlayChosen(process.env),
     kind: aboveAppsWindowKind(false),
     support: aboveAppsScreenSupport() ?? null,
+    relaunch: xWaylandRelaunchForAboveApps(process.env, app.getPath("userData")),
   };
+  if (saved.display === undefined) delete process.env.DISPLAY;
+  else process.env.DISPLAY = saved.display;
   if (saved.signature === undefined) delete process.env.HYPRLAND_INSTANCE_SIGNATURE;
   else process.env.HYPRLAND_INSTANCE_SIGNATURE = saved.signature;
   if (saved.optOut === undefined) delete process.env.OPENBOT_LAYER_OVERLAY;

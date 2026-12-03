@@ -9,7 +9,7 @@ import { createOpenBotLogger, toLogValue } from "@openbot/logging";
 import { Effect, Option, Schema } from "effect";
 import { app } from "electron";
 import { relaunchApp } from "./linux-appimage-relaunch";
-import { layerOverlayUnavailable, quickshellExecutable } from "./linux-layer-overlay";
+import { layerOverlayFailureRecorded, layerOverlayUnavailable, quickshellExecutable } from "./linux-layer-overlay";
 import { onNiriDesktop } from "./linux-tiling-desktop";
 import { x11CompositorRunning } from "./linux-x11-activation";
 
@@ -177,14 +177,16 @@ export function x11OverlaysShow(): boolean {
 }
 
 export function layerOverlayChosen(environment: NodeJS.ProcessEnv): boolean {
-  return (
-    process.platform === "linux" &&
-    runsOnWayland() &&
-    Boolean(environment.HYPRLAND_INSTANCE_SIGNATURE) &&
-    environment.OPENBOT_LAYER_OVERLAY !== "0" &&
-    !layerOverlayUnavailable() &&
-    quickshellExecutable(environment) !== null
-  );
+  if (
+    process.platform !== "linux" ||
+    !runsOnWayland() ||
+    !environment.HYPRLAND_INSTANCE_SIGNATURE ||
+    environment.OPENBOT_LAYER_OVERLAY === "0" ||
+    layerOverlayUnavailable()
+  )
+    return false;
+  const quickshell = quickshellExecutable(environment);
+  return quickshell !== null && !layerOverlayFailureRecorded(quickshell);
 }
 
 export function aboveAppsWindowKind(server: boolean): "panel" | "tool" | "x11" | "layer" | null {
@@ -260,16 +262,19 @@ export const setAboveAppsXWayland = Effect.fn("setAboveAppsXWayland")(function* 
   app.quit();
 });
 
-export const restartOnXWaylandForAboveApps = Effect.fn("restartOnXWaylandForAboveApps")(function* (
-  environment: NodeJS.ProcessEnv,
-  userDataPath: string,
-) {
+export function xWaylandRelaunchForAboveApps(environment: NodeJS.ProcessEnv, userDataPath: string): boolean {
   if (process.platform !== "linux" || !runsOnWayland() || !environment.DISPLAY || onNiriDesktop(environment))
     return false;
   if (layerOverlayChosen(environment)) return false;
   if (!aboveAppsXWaylandChosen(userDataPath)) return false;
-  if (launcherPlatform(process.argv) !== null && !existsSync(join(userDataPath, ABOVE_APPS_OVER_LAUNCHER_FILE)))
-    return false;
+  return launcherPlatform(process.argv) === null || existsSync(join(userDataPath, ABOVE_APPS_OVER_LAUNCHER_FILE));
+}
+
+export const restartOnXWaylandForAboveApps = Effect.fn("restartOnXWaylandForAboveApps")(function* (
+  environment: NodeJS.ProcessEnv,
+  userDataPath: string,
+) {
+  if (!xWaylandRelaunchForAboveApps(environment, userDataPath)) return false;
   return yield* startOnX11(environment, "above-apps").pipe(
     Effect.as(true),
     Effect.catch((error) =>

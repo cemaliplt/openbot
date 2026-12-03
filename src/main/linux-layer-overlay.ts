@@ -6,16 +6,19 @@ import {
   lstatSync,
   mkdirSync,
   readdirSync,
+  readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { createOpenBotLogger, toLogValue } from "@openbot/logging";
-import { Effect, Schema } from "effect";
+import { Effect, Option, Schema } from "effect";
 import {
+  app,
   type BrowserWindow,
   type KeyboardInputEvent,
   type MouseInputEvent,
@@ -43,7 +46,7 @@ const BMP_FILE_HEADER_SIZE = 14;
 const BYTES_PER_PIXEL = 4;
 const ALPHA_SHIFT = 24;
 const CROP_AREA_DIVISOR = 2;
-const FIRST_CONNECTION_TIMEOUT = "4 seconds";
+const FIRST_CONNECTION_TIMEOUT = "2 seconds";
 const ENVIRONMENT_NAMES = new Set([
   "PATH",
   "HOME",
@@ -56,6 +59,8 @@ const ENVIRONMENT_NAMES = new Set([
   "DISPLAY",
   "HYPRLAND_INSTANCE_SIGNATURE",
   "DBUS_SESSION_BUS_ADDRESS",
+  "LD_LIBRARY_PATH",
+  "QML2_IMPORT_PATH",
 ]);
 const ENVIRONMENT_PREFIXES = ["LC_", "XDG_", "QT_", "XCURSOR_", "QS_", "FONTCONFIG_"];
 const APPIMAGE_VARIABLES = [
@@ -70,7 +75,71 @@ const APPIMAGE_VARIABLES = [
   "ARGV0",
 ];
 
+const FAILURE_FILE = "layer-overlay-failure.json";
+
+const FailureRecord = Schema.Struct({ executable: Schema.String, mtimeMs: Schema.Finite, size: Schema.Finite });
+const decodeFailure = Schema.decodeUnknownOption(Schema.fromJsonString(FailureRecord));
+const encodeFailure = Schema.encodeSync(Schema.fromJsonString(FailureRecord));
+
 let overlayUnavailable = false;
+
+function failureFile(): string {
+  return join(app.getPath("userData"), FAILURE_FILE);
+}
+
+function executableStamp(executable: string): { mtimeMs: number; size: number } | null {
+  try {
+    const { mtimeMs, size } = statSync(executable);
+    return { mtimeMs, size };
+  } catch {
+    return null;
+  }
+}
+
+function readFailureFile(file: string): string | null {
+  try {
+    return readFileSync(file, "utf8");
+  } catch (error) {
+    return error instanceof Error && "code" in error && error.code === "ENOENT" ? null : "";
+  }
+}
+
+export function layerOverlayFailureRecorded(executable: string): boolean {
+  const file = failureFile();
+  const text = readFailureFile(file);
+  if (text === null) return false;
+  const record = decodeFailure(text);
+  const stamp = executableStamp(executable);
+  if (
+    Option.isSome(record) &&
+    stamp &&
+    record.value.executable === executable &&
+    record.value.mtimeMs === stamp.mtimeMs &&
+    record.value.size === stamp.size
+  )
+    return true;
+  logger.info("The recorded Quickshell failure does not apply to this Quickshell any more. Trying the overlay again.");
+  try {
+    rmSync(file, { force: true });
+  } catch (error) {
+    logger.warn("Could not remove the recorded Quickshell failure:", toLogValue(error));
+  }
+  return false;
+}
+
+function recordFailure(executable: string): void {
+  const stamp = executableStamp(executable);
+  if (!stamp) {
+    logger.warn("The Quickshell failure was not recorded because the executable cannot be read.");
+    return;
+  }
+  try {
+    writeFileSync(failureFile(), encodeFailure({ executable, ...stamp }));
+    logger.warn("Quickshell failed. The layer overlay stays off until Quickshell changes.");
+  } catch (error) {
+    logger.warn("Could not record the Quickshell failure:", toLogValue(error));
+  }
+}
 
 export function layerOverlayUnavailable(): boolean {
   return overlayUnavailable;
@@ -366,7 +435,7 @@ function cleanEnvironment(socketPath: string): NodeJS.ProcessEnv {
       environment[name] = value;
     }
   }
-  for (const name of APPIMAGE_VARIABLES) delete environment[name];
+  if (process.env.APPDIR || process.env.APPIMAGE) for (const name of APPIMAGE_VARIABLES) delete environment[name];
   environment.OPENBOT_LAYER_SOCKET = socketPath;
   return environment;
 }
@@ -600,6 +669,7 @@ export const startLayerOverlay = Effect.fn("LayerOverlay.start")(function* (
     if (gaveUp) return;
     gaveUp = true;
     overlayUnavailable = true;
+    recordFailure(executable);
     settleGate();
   };
 
