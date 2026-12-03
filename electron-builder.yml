@@ -154,6 +154,8 @@ linux:
   extraResources:
     - from: build/linux/openbot.apparmor
       to: linux/openbot.apparmor
+    - from: resources/linux-layer-overlay
+      to: linux-layer-overlay
     - from: scripts/hosting
       to: hosting
       filter:
