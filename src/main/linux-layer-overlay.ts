@@ -137,11 +137,14 @@ function readRecordedFailure(executable: string): boolean {
   return false;
 }
 
-let recordedFailure: boolean | null = null;
+const recordedFailures = new Map<string, boolean>();
 
 export function layerOverlayFailureRecorded(executable: string): boolean {
-  recordedFailure ??= readRecordedFailure(executable);
-  return recordedFailure;
+  const known = recordedFailures.get(executable);
+  if (known !== undefined) return known;
+  const recorded = readRecordedFailure(executable);
+  recordedFailures.set(executable, recorded);
+  return recorded;
 }
 
 function recordFailure(executable: string): void {

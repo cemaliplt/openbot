@@ -62,7 +62,8 @@ export const startLayerDisplays = Effect.fn("LayerDisplays.start")(function* (en
     refreshRate: (rect) => {
       const display = screen.getDisplayMatching(rect);
       const monitor = monitors.find((candidate) => sameMonitor(candidate, display.bounds));
-      if (monitor && monitor.refreshRate > 0) return monitor.refreshRate;
+      const monitorRate = monitor?.refreshRate ?? 0;
+      if (monitorRate > 0) return monitorRate;
       return display.displayFrequency > 0 ? display.displayFrequency : 0;
     },
     onMonitorsChanged: (listener) => {
