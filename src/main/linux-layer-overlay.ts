@@ -1,5 +1,15 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { accessSync, chmodSync, constants, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  accessSync,
+  chmodSync,
+  constants,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -14,6 +24,7 @@ import {
   type Rectangle,
   screen,
 } from "electron";
+import { hyprlandCursorPosition } from "./linux-hyprland-overlay";
 
 const logger = createOpenBotLogger("linux-layer-overlay");
 
@@ -32,6 +43,21 @@ const BMP_FILE_HEADER_SIZE = 14;
 const BYTES_PER_PIXEL = 4;
 const ALPHA_SHIFT = 24;
 const CROP_AREA_DIVISOR = 2;
+const FIRST_CONNECTION_TIMEOUT = "4 seconds";
+const ENVIRONMENT_NAMES = new Set([
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "LANG",
+  "LANGUAGE",
+  "WAYLAND_DISPLAY",
+  "DISPLAY",
+  "HYPRLAND_INSTANCE_SIGNATURE",
+  "DBUS_SESSION_BUS_ADDRESS",
+]);
+const ENVIRONMENT_PREFIXES = ["LC_", "XDG_", "QT_", "XCURSOR_", "QS_", "FONTCONFIG_"];
 const APPIMAGE_VARIABLES = [
   "LD_LIBRARY_PATH",
   "LD_PRELOAD",
@@ -43,6 +69,12 @@ const APPIMAGE_VARIABLES = [
   "OWD",
   "ARGV0",
 ];
+
+let overlayUnavailable = false;
+
+export function layerOverlayUnavailable(): boolean {
+  return overlayUnavailable;
+}
 
 export type LayerSurfaceKind = "island" | "dock";
 
@@ -142,6 +174,8 @@ interface Surface {
   cursor: string;
   frame: FrameMessage | null;
   frameCount: number;
+  visibleBox: PixelBox | null;
+  visibleSize: Point | null;
   buttons: Set<string>;
   dispose: () => void;
 }
@@ -209,11 +243,44 @@ function visibleBox(pixels: Uint32Array, width: number, height: number): PixelBo
   return { x: left, y: top, width: right - left + 1, height: bottom - top + 1 };
 }
 
-function frameBox(pixels: Uint32Array, width: number, height: number): PixelBox {
-  const whole = { x: 0, y: 0, width, height };
-  const box = visibleBox(pixels, width, height);
-  if (!box || box.width * box.height * CROP_AREA_DIVISOR > width * height) return whole;
-  return box;
+function rowOccupied(pixels: Uint32Array, imageWidth: number, y: number, box: PixelBox): boolean {
+  const row = y * imageWidth;
+  for (let x = box.x; x < box.x + box.width; x++) {
+    if ((pixels[row + x] ?? 0) >>> ALPHA_SHIFT !== 0) return true;
+  }
+  return false;
+}
+
+function columnOccupied(pixels: Uint32Array, imageWidth: number, x: number, box: PixelBox): boolean {
+  for (let y = box.y; y < box.y + box.height; y++) {
+    if ((pixels[y * imageWidth + x] ?? 0) >>> ALPHA_SHIFT !== 0) return true;
+  }
+  return false;
+}
+
+function boxStillTight(pixels: Uint32Array, imageWidth: number, box: PixelBox): boolean {
+  return (
+    rowOccupied(pixels, imageWidth, box.y, box) &&
+    rowOccupied(pixels, imageWidth, box.y + box.height - 1, box) &&
+    columnOccupied(pixels, imageWidth, box.x, box) &&
+    columnOccupied(pixels, imageWidth, box.x + box.width - 1, box)
+  );
+}
+
+function insideBox(inner: Rectangle, outer: PixelBox): boolean {
+  return (
+    inner.x >= outer.x &&
+    inner.y >= outer.y &&
+    inner.x + inner.width <= outer.x + outer.width &&
+    inner.y + inner.height <= outer.y + outer.height
+  );
+}
+
+function cropBox(visible: PixelBox | null, width: number, height: number): PixelBox {
+  if (!visible || visible.width * visible.height * CROP_AREA_DIVISOR > width * height) {
+    return { x: 0, y: 0, width, height };
+  }
+  return visible;
 }
 
 function unpremultiplyBox(source: Uint32Array, imageWidth: number, box: PixelBox): Uint32Array {
@@ -293,7 +360,12 @@ function lineReader(onLine: (line: string) => void, onOversize: () => void): (ch
 }
 
 function cleanEnvironment(socketPath: string): NodeJS.ProcessEnv {
-  const environment: NodeJS.ProcessEnv = { ...process.env };
+  const environment: NodeJS.ProcessEnv = {};
+  for (const [name, value] of Object.entries(process.env)) {
+    if (ENVIRONMENT_NAMES.has(name) || ENVIRONMENT_PREFIXES.some((prefix) => name.startsWith(prefix))) {
+      environment[name] = value;
+    }
+  }
   for (const name of APPIMAGE_VARIABLES) delete environment[name];
   environment.OPENBOT_LAYER_SOCKET = socketPath;
   return environment;
@@ -318,7 +390,12 @@ interface QuickshellSupervisor {
   stop: Effect.Effect<void>;
 }
 
-function superviseQuickshell(executable: string, resourceDirectory: string, socketPath: string): QuickshellSupervisor {
+function superviseQuickshell(
+  executable: string,
+  resourceDirectory: string,
+  socketPath: string,
+  onGiveUp: () => void,
+): QuickshellSupervisor {
   const restarts: number[] = [];
   let child: ChildProcess | null = null;
   let restartTimer: ReturnType<typeof setTimeout> | null = null;
@@ -342,7 +419,13 @@ function superviseQuickshell(executable: string, resourceDirectory: string, sock
         ),
       );
     }
-    started.on("error", (error) => logger.warn("Could not start Quickshell:", toLogValue(error)));
+    started.on("error", (error) => {
+      logger.error("Could not start Quickshell:", toLogValue(error));
+      if (child === started) child = null;
+      if (stopped) return;
+      stopped = true;
+      onGiveUp();
+    });
     started.on("exit", (code, signal) => {
       if (child === started) child = null;
       if (stopped) return;
@@ -351,6 +434,7 @@ function superviseQuickshell(executable: string, resourceDirectory: string, sock
       while (restarts.length > 0 && now - (restarts[0] ?? 0) > RESTART_WINDOW_MS) restarts.shift();
       if (restarts.length >= MAX_RESTARTS) {
         logger.error("Quickshell stopped too often. The layer overlay stays off.");
+        onGiveUp();
         return;
       }
       restarts.push(now);
@@ -396,7 +480,13 @@ function removeStaleDirectories(runtimeDirectory: string): void {
     for (const name of readdirSync(runtimeDirectory)) {
       const pid = Number(OVERLAY_DIRECTORY_PATTERN.exec(name)?.[1]);
       if (!Number.isSafeInteger(pid) || pid <= 0 || processRunning(pid)) continue;
-      rmSync(join(runtimeDirectory, name), { recursive: true, force: true });
+      try {
+        const path = join(runtimeDirectory, name);
+        if (lstatSync(path).uid !== process.getuid?.()) continue;
+        rmSync(path, { recursive: true, force: true });
+      } catch (error) {
+        logger.warn(`Could not remove the old layer overlay directory ${name}:`, toLogValue(error));
+      }
     }
   } catch (error) {
     logger.warn("Could not remove old layer overlay directories:", toLogValue(error));
@@ -494,6 +584,49 @@ export const startLayerOverlay = Effect.fn("LayerOverlay.start")(function* (
   let client: Socket | null = null;
   let nextId = 1;
   let pointer: Point = { x: 0, y: 0 };
+  let pointerStamp = 0;
+  let cursorQuery: Promise<void> | null = null;
+  let connected = false;
+  let gaveUp = false;
+  let gateWaiters: (() => void)[] = [];
+
+  const settleGate = () => {
+    const waiting = gateWaiters;
+    gateWaiters = [];
+    for (const resolve of waiting) resolve();
+  };
+
+  const giveUp = () => {
+    if (gaveUp) return;
+    gaveUp = true;
+    overlayUnavailable = true;
+    settleGate();
+  };
+
+  const firstConnection = Effect.callback<boolean>((resume) => {
+    if (connected || gaveUp) {
+      resume(Effect.succeed(connected));
+      return;
+    }
+    const resolve = () => resume(Effect.succeed(connected));
+    gateWaiters.push(resolve);
+    return Effect.sync(() => {
+      gateWaiters = gateWaiters.filter((waiting) => waiting !== resolve);
+    });
+  }).pipe(Effect.timeoutOrElse({ duration: FIRST_CONNECTION_TIMEOUT, orElse: () => Effect.succeed(false) }));
+
+  const refreshPointer = () => {
+    if (cursorQuery) return;
+    const stamp = pointerStamp;
+    cursorQuery = Effect.runPromise(hyprlandCursorPosition(process.env))
+      .then((cursor) => {
+        if (cursor && stamp === pointerStamp) pointer = { x: Math.round(cursor.x), y: Math.round(cursor.y) };
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        cursorQuery = null;
+      });
+  };
 
   const send = (message: OutgoingMessage) => {
     if (!client || client.destroyed) return;
@@ -554,7 +687,23 @@ export const startLayerOverlay = Effect.fn("LayerOverlay.start")(function* (
     if (surface.frame) send(surface.frame);
   };
 
-  const handlePaint = (surface: Surface, image: Electron.NativeImage) => {
+  const visibleBoxOf = (
+    surface: Surface,
+    dirty: Rectangle,
+    pixels: Uint32Array,
+    size: Electron.Size,
+    bounds: Rectangle,
+  ): PixelBox | null => {
+    const previous = surface.visibleBox;
+    const unscaled = size.width === bounds.width && size.height === bounds.height;
+    const sameSize = surface.visibleSize?.x === size.width && surface.visibleSize?.y === size.height;
+    if (previous && unscaled && sameSize && insideBox(dirty, previous) && boxStillTight(pixels, size.width, previous)) {
+      return previous;
+    }
+    return visibleBox(pixels, size.width, size.height);
+  };
+
+  const handlePaint = (surface: Surface, dirty: Rectangle, image: Electron.NativeImage) => {
     if (!client || client.destroyed || !directory || surface.window.isDestroyed()) return;
     const bounds = surface.window.getBounds();
     if (!sameRectangle(bounds, surface.bounds)) sendPlace(surface);
@@ -567,7 +716,10 @@ export const startLayerOverlay = Effect.fn("LayerOverlay.start")(function* (
       const path = join(directory, `${surface.id}-${sequence % FRAME_NAME_COUNT}.bmp`);
       const temporaryPath = join(directory, `${surface.id}.tmp`);
       const pixels = pixelWords(bitmap);
-      const box = frameBox(pixels, size.width, size.height);
+      const visible = visibleBoxOf(surface, dirty, pixels, size, bounds);
+      surface.visibleBox = visible;
+      surface.visibleSize = { x: size.width, y: size.height };
+      const box = cropBox(visible, size.width, size.height);
       writeFileSync(temporaryPath, encodeBmp(unpremultiplyBox(pixels, size.width, box), box.width, box.height));
       renameSync(temporaryPath, path);
       surface.frame = {
@@ -607,6 +759,7 @@ export const startLayerOverlay = Effect.fn("LayerOverlay.start")(function* (
     }
     const value = message.value;
     pointer = { x: Math.round(value.globalX), y: Math.round(value.globalY) };
+    pointerStamp++;
     if (value.type === "down") {
       surface.buttons.add(value.button);
       surface.window.focusOnWebView();
@@ -622,6 +775,8 @@ export const startLayerOverlay = Effect.fn("LayerOverlay.start")(function* (
     client?.destroy();
     client = socket;
     logger.info("Quickshell connected to the layer overlay.");
+    connected = true;
+    settleGate();
     socket.setEncoding("utf8");
     socket.on(
       "data",
@@ -642,11 +797,18 @@ export const startLayerOverlay = Effect.fn("LayerOverlay.start")(function* (
     ? yield* Effect.acquireRelease(listen(server, socketPath), () => closeServer(server))
     : false;
 
-  if (listening && socketPath) {
-    yield* Effect.acquireRelease(
-      Effect.sync(() => superviseQuickshell(executable, resourceDirectory, socketPath)),
-      (running) => running.stop,
-    );
+  if (!listening || !socketPath) {
+    giveUp();
+    return null;
+  }
+  yield* Effect.acquireRelease(
+    Effect.sync(() => superviseQuickshell(executable, resourceDirectory, socketPath, giveUp)),
+    (running) => running.stop,
+  );
+  if (!(yield* firstConnection)) {
+    if (!gaveUp) logger.error("Quickshell did not connect in time. The layer overlay stays off.");
+    giveUp();
+    return null;
   }
 
   const resendPlaces = () => {
@@ -693,11 +855,13 @@ export const startLayerOverlay = Effect.fn("LayerOverlay.start")(function* (
       cursor: "default",
       frame: null,
       frameCount: 0,
+      visibleBox: null,
+      visibleSize: null,
       buttons: new Set(),
       dispose: () => undefined,
     };
-    const onPaint = (_event: Electron.Event, _dirty: Rectangle, image: Electron.NativeImage) =>
-      handlePaint(surface, image);
+    const onPaint = (_event: Electron.Event, dirty: Rectangle, image: Electron.NativeImage) =>
+      handlePaint(surface, dirty, image);
     const onCursor = (_event: Electron.Event, type: string) => {
       surface.cursor = type;
       send({ msg: "cursor", id: surface.id, shape: type });
@@ -771,7 +935,10 @@ export const startLayerOverlay = Effect.fn("LayerOverlay.start")(function* (
       surface.forced = interactive;
       updateInteractivity(surface);
     },
-    cursorScreenPoint: () => ({ ...pointer }),
+    cursorScreenPoint: () => {
+      refreshPointer();
+      return { ...pointer };
+    },
   };
   return overlay;
 });

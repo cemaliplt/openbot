@@ -321,8 +321,13 @@ import { LicenseDesktopService } from "./license-service";
 import { LinkAccountService } from "./link-account-service";
 import { LinkAccountStore } from "./link-account-store";
 import { relaunchApp } from "./linux-appimage-relaunch";
-import { startLayerDisplays } from "./linux-layer-displays";
-import { layerOverlayResourceDirectory, quickshellExecutable, startLayerOverlay } from "./linux-layer-overlay";
+import { type LayerDisplays, startLayerDisplays } from "./linux-layer-displays";
+import {
+  type LayerOverlay,
+  layerOverlayResourceDirectory,
+  quickshellExecutable,
+  startLayerOverlay,
+} from "./linux-layer-overlay";
 import {
   aboveAppsWindowKind,
   ozonePlatformArguments,
@@ -1142,7 +1147,33 @@ export async function createApplicationServices({
   const openLink = (url: string) => runCauseEffect(externalLinks.open(url));
   let criticalActionTargets: { agents: AgentService; host: HostService; remoteServers: RemoteServerManager } | null =
     null;
-  const windowKind = aboveAppsWindowKind(Boolean(hostedServer || serverModeEnvironment || localServerChild));
+  const serverProcess = Boolean(hostedServer || serverModeEnvironment || localServerChild);
+  let windowKind = aboveAppsWindowKind(serverProcess);
+  let layerOverlay: LayerOverlay | undefined;
+  let layerDisplays: LayerDisplays | null = null;
+  if (windowKind === "layer") {
+    const layerScope = Scope.makeUnsafe();
+    teardown.push(TEARDOWN_ORDER.layerOverlay, "the layer overlay", () => {
+      layerDisplays?.dispose();
+      return Effect.runPromise(Scope.close(layerScope, Exit.void));
+    });
+    const layerExecutable = quickshellExecutable(process.env);
+    const started = layerExecutable
+      ? await Effect.runPromise(
+          startLayerOverlay(
+            layerExecutable,
+            layerOverlayResourceDirectory(process.resourcesPath, app.isPackaged, app.getAppPath()),
+          ).pipe(Scope.provide(layerScope)),
+        )
+      : null;
+    if (started) {
+      layerOverlay = started;
+      layerDisplays = await Effect.runPromise(startLayerDisplays(process.env));
+    } else {
+      await Effect.runPromise(Scope.close(layerScope, Exit.void));
+      windowKind = aboveAppsWindowKind(serverProcess);
+    }
+  }
   const language = new LanguageService({
     path: join(app.getPath("userData"), LANGUAGE_PREFERENCE_FILE),
     systemLocale: app.getLocale(),
@@ -1150,24 +1181,6 @@ export async function createApplicationServices({
   const pointerForwarding =
     windowKind === "tool" ? new PointerForwardingGate(() => screen.getCursorScreenPoint()) : null;
   const topmost = windowKind === "tool" ? new WindowsTopmostKeeper() : null;
-  const layerExecutable = windowKind === "layer" ? quickshellExecutable(process.env) : null;
-  const layerScope = layerExecutable ? Scope.makeUnsafe() : null;
-  const layerOverlay =
-    layerExecutable && layerScope
-      ? await Effect.runPromise(
-          startLayerOverlay(
-            layerExecutable,
-            layerOverlayResourceDirectory(process.resourcesPath, app.isPackaged, app.getAppPath()),
-          ).pipe(Scope.provide(layerScope)),
-        )
-      : undefined;
-  const layerDisplays = layerOverlay ? await Effect.runPromise(startLayerDisplays(process.env)) : null;
-  if (layerScope) {
-    teardown.push(TEARDOWN_ORDER.layerOverlay, "the layer overlay", () => {
-      layerDisplays?.dispose();
-      return Effect.runPromise(Scope.close(layerScope, Exit.void));
-    });
-  }
   const dynamicIsland = new DynamicIslandWindowController({
     windowKind,
     preferencePath: join(app.getPath("userData"), DYNAMIC_ISLAND_PREFERENCE_FILE),

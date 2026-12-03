@@ -195,6 +195,17 @@ const valid: [string, (value: unknown) => unknown, unknown][] = [
     } satisfies AppInfo,
   ],
   [
+    "app info on Hyprland with the layer overlay",
+    decodeAppInfo,
+    {
+      name: "OpenBot",
+      version: "1.0.0",
+      platform: "linux",
+      variant: "production",
+      aboveAppsSupport: "layer",
+    } satisfies AppInfo,
+  ],
+  [
     "app info on a server with no Dynamic Island",
     decodeAppInfo,
     {

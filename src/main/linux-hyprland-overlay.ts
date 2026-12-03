@@ -88,6 +88,19 @@ export const hyprlandMonitors = Effect.fn("hyprlandMonitors")(function* (environ
   return Option.isSome(monitors) ? monitors.value : null;
 });
 
+const HyprlandCursor = Schema.Struct({ x: Schema.Finite, y: Schema.Finite });
+
+const decodeCursor = Schema.decodeUnknownOption(Schema.fromJsonString(HyprlandCursor));
+
+export const hyprlandCursorPosition = Effect.fn("hyprlandCursorPosition")(function* (environment: NodeJS.ProcessEnv) {
+  const directory = hyprlandDirectory(environment);
+  if (!directory) return null;
+  const answer = yield* request(directory, "j/cursorpos").pipe(Effect.catch(() => Effect.succeed(null)));
+  if (answer === null) return null;
+  const cursor = decodeCursor(answer);
+  return Option.isSome(cursor) ? cursor.value : null;
+});
+
 export function watchHyprlandEvents(
   environment: NodeJS.ProcessEnv,
   prefixes: readonly string[],

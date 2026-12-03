@@ -9,7 +9,7 @@ import { createOpenBotLogger, toLogValue } from "@openbot/logging";
 import { Effect, Option, Schema } from "effect";
 import { app } from "electron";
 import { relaunchApp } from "./linux-appimage-relaunch";
-import { quickshellExecutable } from "./linux-layer-overlay";
+import { layerOverlayUnavailable, quickshellExecutable } from "./linux-layer-overlay";
 import { onNiriDesktop } from "./linux-tiling-desktop";
 import { x11CompositorRunning } from "./linux-x11-activation";
 
@@ -182,6 +182,7 @@ export function layerOverlayChosen(environment: NodeJS.ProcessEnv): boolean {
     runsOnWayland() &&
     Boolean(environment.HYPRLAND_INSTANCE_SIGNATURE) &&
     environment.OPENBOT_LAYER_OVERLAY !== "0" &&
+    !layerOverlayUnavailable() &&
     quickshellExecutable(environment) !== null
   );
 }

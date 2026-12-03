@@ -7,12 +7,6 @@ ShellRoot {
 
   property var surfaces: ({})
   property bool everConnected: false
-  readonly property bool harness: Quickshell.env("OPENBOT_LAYER_HARNESS") === "1"
-
-  function trace(text) {
-    if (harness) console.log("openbot-layer " + text)
-  }
-
   function transmit(message) {
     if (!socket.connected) return
     socket.write(JSON.stringify(message) + "\n")
@@ -32,7 +26,6 @@ ShellRoot {
       if (!created) return
       created.outgoing.connect(root.transmit)
       root.surfaces[message.id] = created
-      root.trace("surface " + message.id + " " + message.kind)
       return
     }
     const surface = root.surfaces[message.id]
@@ -40,7 +33,6 @@ ShellRoot {
     if (message.msg === "remove") {
       delete root.surfaces[message.id]
       surface.destroy()
-      root.trace("remove " + message.id)
     } else if (message.msg === "place") {
       surface.place(message)
     } else if (message.msg === "frame") {
@@ -69,12 +61,8 @@ ShellRoot {
       onRead: line => root.receive(line)
     }
     onConnectedChanged: {
-      if (connected) {
-        root.everConnected = true
-        root.trace("connected")
-      } else if (root.everConnected) {
-        Qt.quit()
-      }
+      if (connected) root.everConnected = true
+      else if (root.everConnected) Qt.quit()
     }
     onError: Qt.quit()
   }

@@ -22,14 +22,30 @@ PanelWindow {
   property int loadIndex: 1
   property int lastSeq: -1
   property int clicks: 1
-  readonly property bool harness: Quickshell.env("OPENBOT_LAYER_HARNESS") === "1"
+  property real lastPressTime: 0
+  property real lastPressX: 0
+  property real lastPressY: 0
+  property int lastPressButton: 0
+  readonly property real doubleClickDistance: 5
+  readonly property real pixelRatio: screen && screen.devicePixelRatio > 0 ? screen.devicePixelRatio : 1
   readonly property real offsetX: placeX - display.x
   readonly property real offsetY: placeY - display.y
 
   signal outgoing(var message)
 
-  function trace(text) {
-    if (harness) console.log("openbot-layer " + text)
+  function snap(value) {
+    return Math.round(value * pixelRatio) / pixelRatio
+  }
+
+  function countClicks(mouse) {
+    const now = Date.now()
+    const near = Math.abs(mouse.x - lastPressX) <= doubleClickDistance && Math.abs(mouse.y - lastPressY) <= doubleClickDistance
+    if (mouse.button === lastPressButton && near && now - lastPressTime <= Application.styleHints.mouseDoubleClickInterval) clicks += 1
+    else clicks = 1
+    lastPressTime = now
+    lastPressX = mouse.x
+    lastPressY = mouse.y
+    lastPressButton = mouse.button
   }
 
   function nearestScreen(wanted, screens) {
@@ -52,8 +68,6 @@ PanelWindow {
     placeY = message.y
     placeWidth = message.width
     placeHeight = message.height
-    trace("place " + surfaceId + " " + JSON.stringify(message.display) + " " + message.x + "," + message.y + " "
-      + message.width + "x" + message.height)
   }
 
   function show(message) {
@@ -61,6 +75,7 @@ PanelWindow {
     const scaleX = message.imageWidth > 0 ? placeWidth / message.imageWidth : 1
     const scaleY = message.imageHeight > 0 ? placeHeight / message.imageHeight : 1
     target.frameSeq = message.seq
+    target.scaled = message.imageWidth !== placeWidth || message.imageHeight !== placeHeight
     target.boxX = message.x * scaleX
     target.boxY = message.y * scaleY
     target.boxWidth = message.width * scaleX
@@ -72,7 +87,6 @@ PanelWindow {
     current = index
     loadIndex = 1 - index
     lastSeq = seq
-    if (seq < 3 || seq % 60 === 0) trace("frame " + surfaceId + " seq " + seq + " loaded")
   }
 
   function chromiumCursor(name) {
@@ -186,18 +200,7 @@ PanelWindow {
     })
   }
 
-  onRectsChanged: {
-    const mapped = rects.map(rect => ({
-      x: Math.round(rect.x + offsetX),
-      y: Math.round(rect.y + offsetY),
-      width: Math.round(rect.width),
-      height: Math.round(rect.height)
-    }))
-    trace("region " + surfaceId + " " + JSON.stringify(mapped) + (harness ? " (mask forced empty)" : ""))
-  }
-
   onWantsKeyboardChanged: {
-    trace("keyboard " + surfaceId + " " + (wantsKeyboard ? "on demand" : "none"))
     grabbing = wantsKeyboard
     if (wantsKeyboard) {
       grabRelease.restart()
@@ -206,8 +209,6 @@ PanelWindow {
       grabRelease.stop()
     }
   }
-
-  onShownChanged: trace("visible " + surfaceId + " " + shown)
 
   screen: nearestScreen(display, Quickshell.screens)
   visible: shown && display.width > 0
@@ -219,12 +220,12 @@ PanelWindow {
     left: true
     right: true
   }
-  WlrLayershell.layer: harness ? WlrLayer.Background : WlrLayer.Overlay
+  WlrLayershell.layer: WlrLayer.Overlay
   WlrLayershell.namespace: kind === "dock" ? "openbot-dock" : "openbot-island"
   WlrLayershell.keyboardFocus: !wantsKeyboard ? WlrKeyboardFocus.None
     : grabbing ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.OnDemand
   mask: Region {
-    regions: harness ? [] : maskRegions.instances
+    regions: maskRegions.instances
   }
 
   Variants {
@@ -252,17 +253,18 @@ PanelWindow {
     Image {
       id: first
       property int frameSeq: -1
+      property bool scaled: false
       property real boxX: 0
       property real boxY: 0
       property real boxWidth: win.placeWidth
       property real boxHeight: win.placeHeight
-      x: win.offsetX + boxX
-      y: win.offsetY + boxY
-      width: boxWidth
-      height: boxHeight
+      x: win.snap(win.offsetX + boxX)
+      y: win.snap(win.offsetY + boxY)
+      width: win.snap(boxWidth)
+      height: win.snap(boxHeight)
       cache: false
       asynchronous: true
-      smooth: false
+      smooth: scaled
       visible: win.current === 0
       onStatusChanged: if (status === Image.Ready) win.loaded(0, frameSeq)
     }
@@ -270,17 +272,18 @@ PanelWindow {
     Image {
       id: second
       property int frameSeq: -1
+      property bool scaled: false
       property real boxX: 0
       property real boxY: 0
       property real boxWidth: win.placeWidth
       property real boxHeight: win.placeHeight
-      x: win.offsetX + boxX
-      y: win.offsetY + boxY
-      width: boxWidth
-      height: boxHeight
+      x: win.snap(win.offsetX + boxX)
+      y: win.snap(win.offsetY + boxY)
+      width: win.snap(boxWidth)
+      height: win.snap(boxHeight)
       cache: false
       asynchronous: true
-      smooth: false
+      smooth: scaled
       visible: win.current === 1
       onStatusChanged: if (status === Image.Ready) win.loaded(1, frameSeq)
     }
@@ -297,13 +300,9 @@ PanelWindow {
       onExited: win.sendPointer("leave", mouseX, mouseY, "none", 0, 0, 0, 0)
       onPositionChanged: mouse => win.sendPointer("move", mouse.x, mouse.y, "none", 0, 0, 0, mouse.modifiers)
       onPressed: mouse => {
-        win.clicks = 1
+        win.countClicks(mouse)
         keys.forceActiveFocus()
-        win.sendPointer("down", mouse.x, mouse.y, win.buttonName(mouse.button), 1, 0, 0, mouse.modifiers)
-      }
-      onDoubleClicked: mouse => {
-        win.clicks = 2
-        win.sendPointer("down", mouse.x, mouse.y, win.buttonName(mouse.button), 2, 0, 0, mouse.modifiers)
+        win.sendPointer("down", mouse.x, mouse.y, win.buttonName(mouse.button), win.clicks, 0, 0, mouse.modifiers)
       }
       onReleased: mouse => win.sendPointer("up", mouse.x, mouse.y, win.buttonName(mouse.button), win.clicks, 0, 0,
         mouse.modifiers)
@@ -319,7 +318,6 @@ PanelWindow {
       focus: true
       onActiveFocusChanged: {
         if (activeFocus || !win.wantsKeyboard || win.grabbing) return
-        win.trace("keyboard lost " + win.surfaceId)
         win.outgoing({ msg: "blur", id: win.surfaceId })
       }
       Keys.onPressed: event => {
