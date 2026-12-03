@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { accessSync, chmodSync, constants, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -318,6 +318,29 @@ function prepareDirectory(directory: string): string | null {
   }
 }
 
+const OVERLAY_DIRECTORY_PATTERN = /^openbot-layer-(\d+)$/;
+
+function processRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return !(error instanceof Error && "code" in error && error.code === "ESRCH");
+  }
+}
+
+function removeStaleDirectories(runtimeDirectory: string): void {
+  try {
+    for (const name of readdirSync(runtimeDirectory)) {
+      const pid = Number(OVERLAY_DIRECTORY_PATTERN.exec(name)?.[1]);
+      if (!Number.isSafeInteger(pid) || pid <= 0 || processRunning(pid)) continue;
+      rmSync(join(runtimeDirectory, name), { recursive: true, force: true });
+    }
+  } catch (error) {
+    logger.warn("Could not remove old layer overlay directories:", toLogValue(error));
+  }
+}
+
 function removeDirectory(directory: string | null): void {
   if (directory) rmSync(directory, { recursive: true, force: true });
 }
@@ -398,6 +421,7 @@ export const startLayerOverlay = Effect.fn("LayerOverlay.start")(function* (
   resourceDirectory: string,
 ) {
   const runtimeDirectory = process.env.XDG_RUNTIME_DIR?.trim() || tmpdir();
+  removeStaleDirectories(runtimeDirectory);
   const directory = yield* Effect.acquireRelease(
     Effect.sync(() => prepareDirectory(join(runtimeDirectory, `openbot-layer-${process.pid}`))),
     (prepared) => Effect.sync(() => removeDirectory(prepared)),

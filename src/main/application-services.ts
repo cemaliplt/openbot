@@ -321,6 +321,7 @@ import { LicenseDesktopService } from "./license-service";
 import { LinkAccountService } from "./link-account-service";
 import { LinkAccountStore } from "./link-account-store";
 import { relaunchApp } from "./linux-appimage-relaunch";
+import { startLayerDisplays } from "./linux-layer-displays";
 import { layerOverlayResourceDirectory, quickshellExecutable, startLayerOverlay } from "./linux-layer-overlay";
 import {
   aboveAppsWindowKind,
@@ -1160,10 +1161,12 @@ export async function createApplicationServices({
           ).pipe(Scope.provide(layerScope)),
         )
       : undefined;
+  const layerDisplays = layerOverlay ? await Effect.runPromise(startLayerDisplays(process.env)) : null;
   if (layerScope) {
-    teardown.push(TEARDOWN_ORDER.layerOverlay, "the layer overlay", () =>
-      Effect.runPromise(Scope.close(layerScope, Exit.void)),
-    );
+    teardown.push(TEARDOWN_ORDER.layerOverlay, "the layer overlay", () => {
+      layerDisplays?.dispose();
+      return Effect.runPromise(Scope.close(layerScope, Exit.void));
+    });
   }
   const dynamicIsland = new DynamicIslandWindowController({
     windowKind,
@@ -1173,8 +1176,8 @@ export async function createApplicationServices({
       : {}),
     createWindow: (bounds, display) => createDynamicIslandWindow(bounds, display, windowKind === "layer"),
     loadWindow: (window, display) => loadDynamicIslandRenderer(window, display, appVariant),
-    getDisplays: () => screen.getAllDisplays(),
-    getPrimaryDisplay: () => screen.getPrimaryDisplay(),
+    getDisplays: () => (layerDisplays ?? screen).getAllDisplays(),
+    getPrimaryDisplay: () => (layerDisplays ?? screen).getPrimaryDisplay(),
     getMainWindow: windows.getMainWindow,
     getFocusedWindow: () => BrowserWindow.getFocusedWindow(),
     ensureMainWindow: windows.ensureMainWindow,
@@ -1219,14 +1222,15 @@ export async function createApplicationServices({
     windowKind,
     createWindow: (bounds) => createAgentDockWindow(bounds, windowKind === "layer"),
     loadWindow: loadAgentDockRenderer,
-    screen: layerOverlay
-      ? {
-          getAllDisplays: () => screen.getAllDisplays(),
-          getPrimaryDisplay: () => screen.getPrimaryDisplay(),
-          getDisplayMatching: (rect) => screen.getDisplayMatching(rect),
-          getCursorScreenPoint: () => layerOverlay.cursorScreenPoint(),
-        }
-      : screen,
+    screen:
+      layerOverlay && layerDisplays
+        ? {
+            getAllDisplays: layerDisplays.getAllDisplays,
+            getPrimaryDisplay: layerDisplays.getPrimaryDisplay,
+            getDisplayMatching: layerDisplays.getDisplayMatching,
+            getCursorScreenPoint: () => layerOverlay.cursorScreenPoint(),
+          }
+        : screen,
     getMainWindow: windows.getMainWindow,
     ensureMainWindow: windows.ensureMainWindow,
     presentMainWindow: showMainWindow,

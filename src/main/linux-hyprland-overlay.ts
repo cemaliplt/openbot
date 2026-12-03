@@ -60,6 +60,52 @@ function request(directory: string, command: string): Effect.Effect<string, Hypr
   );
 }
 
+const HyprlandMonitor = Schema.Struct({
+  x: Schema.Number,
+  y: Schema.Number,
+  width: Schema.Number,
+  height: Schema.Number,
+  scale: Schema.Number,
+  reserved: Schema.Tuple([Schema.Number, Schema.Number, Schema.Number, Schema.Number]),
+});
+export type HyprlandMonitor = typeof HyprlandMonitor.Type;
+
+const decodeMonitors = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Array(HyprlandMonitor)));
+
+export const hyprlandMonitors = Effect.fn("hyprlandMonitors")(function* (environment: NodeJS.ProcessEnv) {
+  const directory = hyprlandDirectory(environment);
+  if (!directory) return null;
+  const answer = yield* request(directory, "j/monitors").pipe(
+    Effect.catch((error) =>
+      Effect.sync(() => {
+        logger.warn("Could not read the Hyprland monitors:", toLogValue(error.cause));
+        return null;
+      }),
+    ),
+  );
+  if (answer === null) return null;
+  const monitors = decodeMonitors(answer);
+  return Option.isSome(monitors) ? monitors.value : null;
+});
+
+export function watchHyprlandEvents(
+  environment: NodeJS.ProcessEnv,
+  prefixes: readonly string[],
+  onEvent: () => void,
+): () => void {
+  const directory = hyprlandDirectory(environment);
+  if (!directory) return () => undefined;
+  let pending = "";
+  const events = createConnection(join(directory, ".socket2.sock"));
+  events.on("error", (error) => logger.warn("Could not read the Hyprland events:", toLogValue(error)));
+  events.on("data", (chunk: Buffer) => {
+    const lines = (pending + chunk.toString("utf8")).split("\n");
+    pending = lines.pop() ?? "";
+    if (lines.some((line) => prefixes.some((prefix) => line.startsWith(prefix)))) onEvent();
+  });
+  return () => events.destroy();
+}
+
 function sameSize(client: HyprlandClient, window: BrowserWindow): boolean {
   const bounds = window.getBounds();
   return (
