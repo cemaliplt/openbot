@@ -66,6 +66,7 @@ const HyprlandMonitor = Schema.Struct({
   width: Schema.Number,
   height: Schema.Number,
   scale: Schema.Number,
+  refreshRate: Schema.Number,
   reserved: Schema.Tuple([Schema.Number, Schema.Number, Schema.Number, Schema.Number]),
 });
 export type HyprlandMonitor = typeof HyprlandMonitor.Type;

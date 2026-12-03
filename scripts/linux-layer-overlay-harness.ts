@@ -1,6 +1,7 @@
 import { createInterface } from "node:readline";
 import { Effect, Exit, Schema, Scope } from "effect";
 import { app, BrowserWindow } from "electron";
+import { type LayerDisplays, startLayerDisplays } from "../src/main/linux-layer-displays";
 import {
   type LayerOverlay,
   type LayerSurfaceKind,
@@ -40,6 +41,8 @@ const Command = Schema.Union([
   Schema.Struct({ id: Schema.Number, op: Schema.Literal("attach"), kind: Schema.Literals(["island", "dock"]) }),
   Schema.Struct({ id: Schema.Number, op: Schema.Literal("region") }),
   Schema.Struct({ id: Schema.Number, op: Schema.Literal("page") }),
+  Schema.Struct({ id: Schema.Number, op: Schema.Literal("events") }),
+  Schema.Struct({ id: Schema.Number, op: Schema.Literal("visible"), visible: Schema.Boolean }),
   Schema.Struct({ id: Schema.Number, op: Schema.Literal("close") }),
   Schema.Struct({ id: Schema.Number, op: Schema.Literal("quit") }),
 ]);
@@ -51,6 +54,8 @@ const resourceDirectory = process.env.OPENBOT_E2E_RESOURCES ?? "";
 const scope = Scope.makeUnsafe();
 const windows: BrowserWindow[] = [];
 let overlay: LayerOverlay | null = null;
+let displays: LayerDisplays | null = null;
+const paintEvents: string[] = [];
 
 function answer(id: number, json: string): void {
   process.stdout.write(`@@{"id":${id},"value":${json}}\n`);
@@ -92,9 +97,15 @@ function detect(command: Extract<Command, { op: "detect" }>) {
 
 async function start(executable: string) {
   const began = Date.now();
-  overlay = await Effect.runPromise(startLayerOverlay(executable, resourceDirectory).pipe(Scope.provide(scope)));
+  displays = await Effect.runPromise(startLayerDisplays(process.env));
+  overlay = await Effect.runPromise(
+    startLayerOverlay(executable, resourceDirectory, displays).pipe(Scope.provide(scope)),
+  );
   const elapsedMs = Date.now() - began;
-  if (!overlay) await Effect.runPromise(Scope.close(scope, Exit.void));
+  if (!overlay) {
+    displays.dispose();
+    await Effect.runPromise(Scope.close(scope, Exit.void));
+  }
   return { overlay: overlay !== null, unavailable: layerOverlayUnavailable(), elapsedMs };
 }
 
@@ -110,6 +121,17 @@ async function attach(kind: LayerSurfaceKind) {
     webPreferences: { offscreen: true },
   });
   windows.push(window);
+  const contents = window.webContents;
+  const setFrameRate = contents.setFrameRate.bind(contents);
+  contents.setFrameRate = (rate) => {
+    paintEvents.push(`rate:${rate}`);
+    setFrameRate(rate);
+  };
+  const stopPainting = contents.stopPainting.bind(contents);
+  contents.stopPainting = () => {
+    paintEvents.push("stop");
+    stopPainting();
+  };
   await window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(PAGE)}`);
   overlay?.attach(window, kind);
   return { attached: overlay !== null, width: 400, height: 200 };
@@ -136,10 +158,19 @@ async function run(command: Command): Promise<string> {
     }
     case "page":
       return JSON.stringify(await pageState());
+    case "events":
+      return JSON.stringify(paintEvents);
+    case "visible": {
+      const window = windows[0];
+      if (window) overlay?.setVisible(window, command.visible);
+      return "true";
+    }
     case "close":
+      displays?.dispose();
       await Effect.runPromise(Scope.close(scope, Exit.void));
       return JSON.stringify({ unavailable: layerOverlayUnavailable() });
     case "quit":
+      displays?.dispose();
       await Effect.runPromise(Scope.close(scope, Exit.void));
       for (const window of windows) if (!window.isDestroyed()) window.destroy();
       setImmediate(() => app.exit(0));

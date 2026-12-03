@@ -1158,18 +1158,22 @@ export async function createApplicationServices({
       return Effect.runPromise(Scope.close(layerScope, Exit.void));
     });
     const layerExecutable = quickshellExecutable(process.env);
-    const started = layerExecutable
-      ? await Effect.runPromise(
-          startLayerOverlay(
-            layerExecutable,
-            layerOverlayResourceDirectory(process.resourcesPath, app.isPackaged, app.getAppPath()),
-          ).pipe(Scope.provide(layerScope)),
-        )
-      : null;
+    layerDisplays = layerExecutable ? await Effect.runPromise(startLayerDisplays(process.env)) : null;
+    const started =
+      layerExecutable && layerDisplays
+        ? await Effect.runPromise(
+            startLayerOverlay(
+              layerExecutable,
+              layerOverlayResourceDirectory(process.resourcesPath, app.isPackaged, app.getAppPath()),
+              layerDisplays,
+            ).pipe(Scope.provide(layerScope)),
+          )
+        : null;
     if (started) {
       layerOverlay = started;
-      layerDisplays = await Effect.runPromise(startLayerDisplays(process.env));
     } else {
+      layerDisplays?.dispose();
+      layerDisplays = null;
       await Effect.runPromise(Scope.close(layerScope, Exit.void));
       windowKind = aboveAppsWindowKind(serverProcess);
     }

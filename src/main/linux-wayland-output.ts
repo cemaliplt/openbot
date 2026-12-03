@@ -247,7 +247,7 @@ export const setAboveAppsXWayland = Effect.fn("setAboveAppsXWayland")(function* 
     return;
   }
   const support = aboveAppsScreenSupport();
-  if (support !== "restart" && support !== "layer") return yield* keepAboveAppsXWayland(userDataPath, feature);
+  if (support !== "restart") return yield* keepAboveAppsXWayland(userDataPath, feature);
   yield* Effect.tryPromise({
     try: async () => {
       await writeFile(file, "");
@@ -256,7 +256,6 @@ export const setAboveAppsXWayland = Effect.fn("setAboveAppsXWayland")(function* 
     },
     catch: (cause) => new AboveAppsXWaylandFailure({ cause }),
   });
-  if (support === "layer") return;
   logger.info(`The ${feature} shows above other apps, so OpenBot starts again on XWayland.`);
   relaunchApp(app, process.argv.slice(1));
   app.quit();

@@ -28,10 +28,11 @@ import {
   screen,
 } from "electron";
 import { hyprlandCursorPosition } from "./linux-hyprland-overlay";
+import type { LayerDisplays } from "./linux-layer-displays";
 
 const logger = createOpenBotLogger("linux-layer-overlay");
 
-const MAX_FPS = 120;
+const MAX_FPS = 90;
 const PASSIVE_FPS = 30;
 const UNKNOWN_REFRESH_RATE = 60;
 const CALM_DELAY_MS = 1_000;
@@ -110,7 +111,7 @@ function readFailureFile(file: string): string | null {
   }
 }
 
-export function layerOverlayFailureRecorded(executable: string): boolean {
+function readRecordedFailure(executable: string): boolean {
   const file = failureFile();
   const text = readFailureFile(file);
   if (text === null) return false;
@@ -134,6 +135,13 @@ export function layerOverlayFailureRecorded(executable: string): boolean {
     logger.warn("Could not remove the recorded Quickshell failure:", toLogValue(error));
   }
   return false;
+}
+
+let recordedFailure: boolean | null = null;
+
+export function layerOverlayFailureRecorded(executable: string): boolean {
+  recordedFailure ??= readRecordedFailure(executable);
+  return recordedFailure;
 }
 
 function recordFailure(executable: string): void {
@@ -252,6 +260,7 @@ interface Surface {
   interactive: boolean;
   calmTimer: ReturnType<typeof setTimeout> | null;
   appliedRate: number;
+  refreshRate: number;
   cursor: string;
   frame: FrameMessage | null;
   frameCount: number;
@@ -468,6 +477,7 @@ function stopChild(child: ChildProcess): Effect.Effect<void> {
 }
 
 interface QuickshellSupervisor {
+  exited: () => boolean;
   stop: Effect.Effect<void>;
 }
 
@@ -525,6 +535,7 @@ function superviseQuickshell(
   start();
 
   return {
+    exited: () => restarts.length > 0,
     stop: Effect.suspend(() => {
       stopped = true;
       if (restartTimer) clearTimeout(restartTimer);
@@ -652,6 +663,7 @@ function sameRectangle(left: Rectangle, right: Rectangle): boolean {
 export const startLayerOverlay = Effect.fn("LayerOverlay.start")(function* (
   executable: string,
   resourceDirectory: string,
+  displays: LayerDisplays,
 ) {
   const runtimeDirectory = process.env.XDG_RUNTIME_DIR?.trim() || tmpdir();
   removeStaleDirectories(runtimeDirectory);
@@ -677,12 +689,16 @@ export const startLayerOverlay = Effect.fn("LayerOverlay.start")(function* (
     for (const resolve of waiting) resolve();
   };
 
-  const giveUp = () => {
-    if (gaveUp) return;
+  const skipOverlay = () => {
+    if (gaveUp) return false;
     gaveUp = true;
     overlayUnavailable = true;
-    recordFailure(executable);
     settleGate();
+    return true;
+  };
+
+  const giveUp = () => {
+    if (skipOverlay()) recordFailure(executable);
   };
 
   const firstConnection = Effect.callback<boolean>((resume) => {
@@ -715,12 +731,14 @@ export const startLayerOverlay = Effect.fn("LayerOverlay.start")(function* (
     client.write(`${JSON.stringify(message)}\n`);
   };
 
-  const refreshRate = (surface: Surface) =>
-    screen.getDisplayMatching(surface.window.getBounds()).displayFrequency ?? UNKNOWN_REFRESH_RATE;
-
   const applyRate = (surface: Surface) => {
     if (surface.window.isDestroyed()) return;
-    const frequency = refreshRate(surface);
+    const measured = displays.refreshRate(surface.window.getBounds());
+    const frequency = measured > 0 ? measured : UNKNOWN_REFRESH_RATE;
+    if (frequency !== surface.refreshRate) {
+      surface.refreshRate = frequency;
+      logger.info(`Refresh rate of ${surface.id}: ${frequency} Hz`);
+    }
     const rate = surface.interactive ? interactiveRate(frequency) : passiveRate(frequency);
     if (rate === surface.appliedRate) return;
     surface.appliedRate = rate;
@@ -883,13 +901,14 @@ export const startLayerOverlay = Effect.fn("LayerOverlay.start")(function* (
     giveUp();
     return null;
   }
-  yield* Effect.acquireRelease(
+  const supervisor = yield* Effect.acquireRelease(
     Effect.sync(() => superviseQuickshell(executable, resourceDirectory, socketPath, giveUp)),
     (running) => running.stop,
   );
   if (!(yield* firstConnection)) {
-    if (!gaveUp) logger.error("Quickshell did not connect in time. The layer overlay stays off.");
-    giveUp();
+    if (supervisor.exited()) giveUp();
+    else if (skipOverlay())
+      logger.error("Quickshell did not connect in time. The layer overlay stays off this session.");
     return null;
   }
 
@@ -900,6 +919,10 @@ export const startLayerOverlay = Effect.fn("LayerOverlay.start")(function* (
       applyRate(surface);
     }
   };
+  const applyRates = () => {
+    for (const surface of surfaces.values()) applyRate(surface);
+  };
+  const stopWatchingMonitors = displays.onMonitorsChanged(applyRates);
   screen.on("display-metrics-changed", resendPlaces);
   screen.on("display-added", resendPlaces);
   screen.on("display-removed", resendPlaces);
@@ -934,6 +957,7 @@ export const startLayerOverlay = Effect.fn("LayerOverlay.start")(function* (
       interactive: false,
       calmTimer: null,
       appliedRate: 0,
+      refreshRate: 0,
       cursor: "default",
       frame: null,
       frameCount: 0,
@@ -974,6 +998,7 @@ export const startLayerOverlay = Effect.fn("LayerOverlay.start")(function* (
 
   yield* Effect.addFinalizer(() =>
     Effect.sync(() => {
+      stopWatchingMonitors();
       screen.off("display-metrics-changed", resendPlaces);
       screen.off("display-added", resendPlaces);
       screen.off("display-removed", resendPlaces);

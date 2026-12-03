@@ -9,6 +9,8 @@ export interface LayerDisplays {
   getAllDisplays: () => Display[];
   getPrimaryDisplay: () => Display;
   getDisplayMatching: (rect: Rectangle) => Display;
+  refreshRate: (rect: Rectangle) => number;
+  onMonitorsChanged: (listener: () => void) => () => void;
   dispose: () => void;
 }
 
@@ -40,9 +42,12 @@ function withReservedSpace(display: Display, monitors: readonly HyprlandMonitor[
 
 export const startLayerDisplays = Effect.fn("LayerDisplays.start")(function* (environment: NodeJS.ProcessEnv) {
   let monitors: readonly HyprlandMonitor[] = [];
+  const listeners = new Set<() => void>();
   const refresh = () =>
     Effect.runPromise(hyprlandMonitors(environment)).then((read) => {
-      if (read) monitors = read;
+      if (!read) return;
+      monitors = read;
+      for (const listener of listeners) listener();
     });
   yield* Effect.promise(refresh);
   const stopWatching = watchHyprlandEvents(environment, MONITOR_EVENTS, () => void refresh());
@@ -54,7 +59,18 @@ export const startLayerDisplays = Effect.fn("LayerDisplays.start")(function* (en
     getAllDisplays: () => screen.getAllDisplays().map((display) => withReservedSpace(display, monitors)),
     getPrimaryDisplay: () => withReservedSpace(screen.getPrimaryDisplay(), monitors),
     getDisplayMatching: (rect) => withReservedSpace(screen.getDisplayMatching(rect), monitors),
+    refreshRate: (rect) => {
+      const display = screen.getDisplayMatching(rect);
+      const monitor = monitors.find((candidate) => sameMonitor(candidate, display.bounds));
+      if (monitor && monitor.refreshRate > 0) return monitor.refreshRate;
+      return display.displayFrequency > 0 ? display.displayFrequency : 0;
+    },
+    onMonitorsChanged: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
     dispose: () => {
+      listeners.clear();
       stopWatching();
       screen.off("display-added", onScreen);
       screen.off("display-removed", onScreen);

@@ -133,10 +133,15 @@ when a monitor comes on, and the next start uses Wayland again.
 
 ## The Dynamic Island or the agent dock on Wayland
 
-On Wayland, the Dynamic Island and the agent dock "Above other apps" show only through XWayland. Settings then
-shows "Restart needed" with a Restart button. After Restart, OpenBot starts on XWayland at each start while the
-island is on or the dock is "Above other apps". This is also true when the launcher starts OpenBot with
-`--ozone-platform=wayland`, but only after you click Restart. To stay on Wayland, turn off the island and set the
+On Hyprland with Quickshell installed, OpenBot shows the island and the dock as layers. They need no XWayland.
+Set `OPENBOT_LAYER_OVERLAY=0` to turn this off. If Quickshell crashes, the layers stay off for a day or until
+Quickshell changes. OpenBot records this in `layer-overlay-failure.json` in the user data folder. Delete the file to
+try again at once.
+
+On other Wayland desktops, the Dynamic Island and the agent dock "Above other apps" show only through
+XWayland. Settings then shows "Restart needed" with a Restart button. After Restart, OpenBot starts on XWayland
+at each start while the island is on or the dock is "Above other apps". This is also true when the launcher starts
+OpenBot with `--ozone-platform=wayland`, but only after you click Restart. To stay on Wayland, turn off the island and set the
 dock to "In the OpenBot window". Without XWayland (no `DISPLAY`), OpenBot stays on Wayland and Settings has no
 Restart button.
 

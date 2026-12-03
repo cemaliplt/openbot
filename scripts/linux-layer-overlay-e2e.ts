@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, statSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -20,6 +21,11 @@ const FIELD = { x: 170, y: 30 };
 const SURFACE = "island-1";
 const MESSAGE_ORDER = ["surface", "place", "region", "visible", "keyboard", "cursor"];
 const OVERSIZE_LENGTH = 300_000;
+const PASSIVE_FPS = 30;
+const MAX_FPS = 90;
+const CALM_BOUND_MS = 900;
+const FAILURE_FILE = "layer-overlay-failure.json";
+const RATE_CASES = [144, 73.132, 24];
 
 const FAKE_QUICKSHELL = `const net = require("node:net");
 const fs = require("node:fs");
@@ -105,6 +111,7 @@ const decodePage = Schema.decodeUnknownSync(
   Schema.fromJsonString(Schema.Struct({ clicks: Schema.Number, text: Schema.String, blurs: Schema.Number })),
 );
 const decodeText = Schema.decodeUnknownSync(Schema.String);
+const decodeEvents = Schema.decodeUnknownSync(Schema.Array(Schema.String));
 const decodeRecord = Schema.decodeUnknownSync(
   Schema.fromJsonString(
     Schema.Struct({ pid: Schema.Number, line: Schema.String, copy: Schema.optional(Schema.String) }),
@@ -346,6 +353,90 @@ function checkBmp(file: string, frame: Message): void {
   );
 }
 
+interface FakeHyprland {
+  close: () => Promise<void>;
+}
+
+async function startFakeHyprland(directory: string, refreshRate: number): Promise<FakeHyprland> {
+  await mkdir(directory, { recursive: true });
+  const monitors = JSON.stringify([
+    { x: 0, y: 0, width: 1600, height: 1000, scale: 1, refreshRate, reserved: [0, 0, 0, 0] },
+  ]);
+  const sockets = new Set<{ destroy: () => void }>();
+  const commands = createServer((socket) => {
+    let text = "";
+    socket.on("data", (chunk) => {
+      text += chunk.toString("utf8");
+    });
+    socket.on("end", () => socket.end(text === "j/monitors" ? monitors : "[]"));
+    socket.on("error", () => undefined);
+  });
+  const events = createServer((socket) => {
+    sockets.add(socket);
+    socket.on("error", () => undefined);
+  });
+  const listen = (server: Server, path: string) => new Promise<void>((done) => server.listen(path, () => done()));
+  await listen(commands, join(directory, ".socket.sock"));
+  await listen(events, join(directory, ".socket2.sock"));
+  return {
+    close: async () => {
+      for (const socket of sockets) socket.destroy();
+      await new Promise((done) => commands.close(done));
+      await new Promise((done) => events.close(done));
+    },
+  };
+}
+
+async function rateScenario(bundle: string, root: string, sessions: Session[], hyprlands: FakeHyprland[], hz: number) {
+  const name = `rate-${hz}`;
+  const runtime = join(root, `runtime-${name}`);
+  hyprlands.push(await startFakeHyprland(join(runtime, "hypr", "e2e_layer"), hz));
+  const session = await startSession(bundle, root, name, "ok");
+  sessions.push(session);
+  const started = await session.send({ op: "start", executable: join(root, "bin", "quickshell") }, decodeStart);
+  assert.equal(started.overlay, true, `${name}: the overlay starts`);
+  await session.send({ op: "attach", kind: "island" }, decodeAttach);
+  const events = () => session.send({ op: "events" }, decodeEvents);
+  const interactive = Math.min(MAX_FPS, Math.round(hz));
+  const passive = Math.min(PASSIVE_FPS, interactive);
+  const changes = interactive !== passive;
+  await until(async () => (await events()).length >= 1, `${name}: the first frame rate`);
+  assert.deepEqual(await events(), [`rate:${passive}`], `${name}: a new surface starts at the passive rate`);
+  sendFromFake(session, pointer("enter", BUTTON, "none", 0));
+  if (changes) {
+    await until(async () => (await events()).length >= 2, `${name}: the interactive rate`);
+  }
+  assert.deepEqual(
+    await events(),
+    changes ? [`rate:${passive}`, `rate:${interactive}`] : [`rate:${passive}`],
+    `${name}: the pointer takes the surface to min(${MAX_FPS}, monitor rate)`,
+  );
+  const left = Date.now();
+  sendFromFake(session, pointer("leave", BUTTON, "none", 0));
+  if (changes) {
+    await until(async () => (await events()).length >= 3, `${name}: the passive rate after the pointer left`);
+    assert.ok(Date.now() - left >= CALM_BOUND_MS, `${name}: the passive rate waits about a second`);
+  } else {
+    await sleep(CALM_BOUND_MS + 300);
+  }
+  assert.deepEqual(
+    await events(),
+    changes ? [`rate:${passive}`, `rate:${interactive}`, `rate:${passive}`] : [`rate:${passive}`],
+    `${name}: the surface goes back to the passive rate`,
+  );
+  await session.send({ op: "visible", visible: false }, () => undefined);
+  await until(async () => (await events()).at(-1) === "stop", `${name}: stopPainting when hidden`);
+  await finishSession(session);
+  sessions.pop();
+  const shown = `${hz}`;
+  assert.equal(
+    session.logLines.filter((line) => line.includes(`Refresh rate of ${SURFACE}: ${shown} Hz`)).length,
+    1,
+    `${name}: the monitor rate is logged once`,
+  );
+  return { hz, passive, interactive };
+}
+
 async function detectScenario(session: Session, binDirectory: string, emptyDirectory: string, plainDirectory: string) {
   const detect = (signature: boolean, ozone: string, optOut: boolean, path: string) =>
     session.send({ op: "detect", signature, ozone, optOut, path }, decodeDetect);
@@ -387,6 +478,7 @@ async function gateScenario(
   mode: string,
   executable: string,
   binDirectory: string,
+  recorded: boolean,
 ) {
   const session = await startSession(bundle, root, name, mode);
   const result = await session.send({ op: "start", executable }, decodeStart);
@@ -399,7 +491,13 @@ async function gateScenario(
   );
   assert.equal(again.chosen, false, `${name}: a failed start turns the layer choice off`);
   await finishSession(session);
-  return result;
+  assert.equal(
+    existsSync(join(userDataDirectory(root, name), FAILURE_FILE)),
+    recorded,
+    `${name}: the failure file ${recorded ? "is" : "is not"} written`,
+  );
+  const timeouts = session.logLines.filter((line) => line.includes("did not connect in time")).length;
+  return { ...result, timeouts };
 }
 
 async function failureScenario(bundle: string, root: string, sessions: Session[]) {
@@ -447,19 +545,28 @@ async function failureScenario(bundle: string, root: string, sessions: Session[]
     [false, true],
     "with the XWayland marker the start takes the relaunch path",
   );
+  await finishSession(next);
+  sessions.pop();
+
+  const freshDetect = async (name: string) => {
+    const session = await startSession(bundle, root, name, "ok", {}, "retry");
+    sessions.push(session);
+    const result = await detect(session);
+    await finishSession(session);
+    sessions.pop();
+    return { result, retried: session.logLines.filter((line) => line.includes("Trying the overlay again")).length };
+  };
+
   await utimes(retryFake, new Date(1_000_000_000_000), new Date(1_000_000_000_000));
-  const touched = await detect(next);
+  const touchedRun = await freshDetect("retry-touched");
+  const touched = touchedRun.result;
   assert.deepEqual(
     [touched.chosen, touched.relaunch],
     [true, false],
     "a touched executable makes layer chosen again and cancels the relaunch",
   );
   assert.equal(existsSync(failureFile), false, "the mismatched file is removed");
-  assert.equal(
-    next.logLines.filter((line) => line.includes("Trying the overlay again")).length,
-    1,
-    "the ignored file is logged once",
-  );
+  assert.equal(touchedRun.retried, 1, "the ignored file is logged once");
   const touchedStamp = statSync(retryFake);
   await writeFile(
     failureFile,
@@ -470,11 +577,9 @@ async function failureScenario(bundle: string, root: string, sessions: Session[]
       recordedAt: Date.now() - 2 * 24 * 60 * 60 * 1_000,
     }),
   );
-  const expired = await detect(next);
+  const expired = (await freshDetect("retry-expired")).result;
   assert.equal(expired.chosen, true, "a failure older than a day lets layer be chosen again");
   assert.equal(existsSync(failureFile), false, "the expired file is removed");
-  await finishSession(next);
-  sessions.pop();
 
   const again = await startSession(bundle, root, "retry-c", "exit", {}, "retry");
   sessions.push(again);
@@ -485,20 +590,39 @@ async function failureScenario(bundle: string, root: string, sessions: Session[]
   await writeFile(retryFake, `#!${process.execPath}\n${FAKE_QUICKSHELL}\n`);
   await chmod(retryFake, 0o755);
 
-  const replaced = await startSession(bundle, root, "retry-d", "ok", {}, "retry");
-  sessions.push(replaced);
-  const afterReplace = await detect(replaced);
+  const afterReplace = (await freshDetect("retry-replaced")).result;
   assert.equal(afterReplace.chosen, true, "a replaced executable is tried again");
   assert.equal(existsSync(failureFile), false, "the file of the replaced executable is removed");
   await writeFile(failureFile, "{not json");
-  const afterCorrupt = await detect(replaced);
+  const afterCorrupt = (await freshDetect("retry-corrupt")).result;
   assert.equal(afterCorrupt.chosen, true, "a corrupt file is ignored");
   assert.equal(existsSync(failureFile), false, "a corrupt file is removed");
   await writeFile(failureFile, JSON.stringify({ executable: retryFake }));
-  const afterShape = await detect(replaced);
+  const afterShape = (await freshDetect("retry-shape")).result;
   assert.equal(afterShape.chosen, true, "a file with the wrong shape is ignored");
   assert.equal(existsSync(failureFile), false, "a file with the wrong shape is removed");
-  await finishSession(replaced);
+
+  const cached = await startSession(bundle, root, "retry-cached", "ok", {}, "retry");
+  sessions.push(cached);
+  await writeFile(failureFile, JSON.stringify({ executable: retryFake }));
+  const firstDecision = await detect(cached);
+  const currentStamp = statSync(retryFake);
+  await writeFile(
+    failureFile,
+    JSON.stringify({
+      executable: retryFake,
+      mtimeMs: currentStamp.mtimeMs,
+      size: currentStamp.size,
+      recordedAt: Date.now(),
+    }),
+  );
+  const secondDecision = await detect(cached);
+  assert.deepEqual(
+    [firstDecision.chosen, secondDecision.chosen, existsSync(failureFile)],
+    [true, true, true],
+    "the failure file is read once per process: a later file does not change the decision or get deleted",
+  );
+  await finishSession(cached);
   sessions.pop();
   return { failed, skipped, relaunch, touched, afterReplace, afterCorrupt, afterShape };
 }
@@ -533,6 +657,7 @@ async function main(): Promise<void> {
   await mkdir(OUT, { recursive: true });
   const root = await mkdtemp(join(tmpdir(), "openbot-layer-e2e-"));
   const sessions: Session[] = [];
+  const hyprlands: FakeHyprland[] = [];
   try {
     const bin = join(root, "bin");
     const empty = join(root, "empty");
@@ -673,16 +798,21 @@ async function main(): Promise<void> {
 
     const gates = {
       connects: started,
-      missing: await gateScenario(bundle, root, "gate-missing", "ok", missingExecutable, bin),
-      exits: await gateScenario(bundle, root, "gate-exit", "exit", fake, bin),
-      silent: await gateScenario(bundle, root, "gate-silent", "silent", fake, bin),
+      missing: await gateScenario(bundle, root, "gate-missing", "ok", missingExecutable, bin, false),
+      exits: await gateScenario(bundle, root, "gate-exit", "exit", fake, bin, true),
+      silent: await gateScenario(bundle, root, "gate-silent", "silent", fake, bin, false),
     };
+    assert.equal(gates.silent.timeouts, 1, "a first-connection timeout is logged once");
+    assert.equal(gates.exits.timeouts, 0, "an exiting quickshell is not a timeout");
     for (const name of ["gate-exit", "gate-silent"]) {
       await sleep(100);
       for (const pid of fakePids(join(root, `fake-${name}`))) {
         await until(() => !alive(pid), `the fake of ${name} to stop`);
       }
     }
+
+    const rates = [];
+    for (const hz of RATE_CASES) rates.push(await rateScenario(bundle, root, sessions, hyprlands, hz));
 
     const fallback = await failureScenario(bundle, root, sessions);
     const plainEnvironment = await environmentScenario(bundle, root, sessions, fake, false);
@@ -726,6 +856,7 @@ async function main(): Promise<void> {
     const report = {
       detection,
       gates,
+      rates,
       fallback,
       plainEnvironment,
       appImageEnvironment,
@@ -735,6 +866,7 @@ async function main(): Promise<void> {
     await writeFile(join(OUT, "report.json"), `${JSON.stringify(report, null, 2)}\n`);
     process.stdout.write(`PASS: ${join(OUT, "report.json")}\n`);
   } finally {
+    for (const hyprland of hyprlands) await hyprland.close();
     for (const session of sessions) {
       if (session.child.exitCode === null && session.child.signalCode === null) {
         session.child.kill("SIGTERM");
@@ -753,6 +885,7 @@ async function main(): Promise<void> {
       "retry-b",
       "retry-c",
       "retry-d",
+      ...RATE_CASES.map((hz) => `rate-${hz}`),
     ]) {
       for (const pid of fakePids(join(root, `fake-${name}`))) if (alive(pid)) process.kill(pid, "SIGTERM");
     }
