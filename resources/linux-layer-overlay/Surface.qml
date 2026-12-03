@@ -16,6 +16,7 @@ PanelWindow {
   property var rects: []
   property bool shown: true
   property bool wantsKeyboard: false
+  property bool grabbing: false
   property string cursorName: "default"
   property int current: 0
   property int loadIndex: 1
@@ -191,7 +192,13 @@ PanelWindow {
 
   onWantsKeyboardChanged: {
     trace("keyboard " + surfaceId + " " + (wantsKeyboard ? "on demand" : "none"))
-    if (wantsKeyboard) keys.forceActiveFocus()
+    grabbing = wantsKeyboard
+    if (wantsKeyboard) {
+      grabRelease.restart()
+      keys.forceActiveFocus()
+    } else {
+      grabRelease.stop()
+    }
   }
 
   onShownChanged: trace("visible " + surfaceId + " " + shown)
@@ -208,7 +215,8 @@ PanelWindow {
   }
   WlrLayershell.layer: harness ? WlrLayer.Background : WlrLayer.Overlay
   WlrLayershell.namespace: kind === "dock" ? "openbot-dock" : "openbot-island"
-  WlrLayershell.keyboardFocus: wantsKeyboard ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.None
+  WlrLayershell.keyboardFocus: !wantsKeyboard ? WlrKeyboardFocus.None
+    : grabbing ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.OnDemand
   mask: Region {
     regions: harness ? [] : maskRegions.instances
   }
@@ -223,6 +231,12 @@ PanelWindow {
       width: Math.round(modelData.width)
       height: Math.round(modelData.height)
     }
+  }
+
+  Timer {
+    id: grabRelease
+    interval: 150
+    onTriggered: win.grabbing = false
   }
 
   Item {
@@ -289,6 +303,11 @@ PanelWindow {
       id: keys
       anchors.fill: parent
       focus: true
+      onActiveFocusChanged: {
+        if (activeFocus || !win.wantsKeyboard || win.grabbing) return
+        win.trace("keyboard lost " + win.surfaceId)
+        win.outgoing({ msg: "blur", id: win.surfaceId })
+      }
       Keys.onPressed: event => {
         const name = win.keyName(event.key)
         if (name !== "") win.sendKey("down", name, "", event.modifiers)

@@ -84,7 +84,14 @@ const KeyMessage = Schema.Struct({
 });
 type KeyMessage = typeof KeyMessage.Type;
 
-const decodeIncoming = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Union([PointerMessage, KeyMessage])));
+const BlurMessage = Schema.Struct({
+  msg: Schema.Literal("blur"),
+  id: SurfaceId,
+});
+
+const decodeIncoming = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Union([PointerMessage, KeyMessage, BlurMessage])),
+);
 
 interface FrameMessage {
   msg: "frame";
@@ -526,11 +533,15 @@ export const startLayerOverlay = Effect.fn("LayerOverlay.start")(function* (
       if (event) surface.window.webContents.sendInputEvent(event);
       return;
     }
+    if (message.value.msg === "blur") {
+      surface.window.blurWebView();
+      return;
+    }
     const value = message.value;
     pointer = { x: Math.round(value.globalX), y: Math.round(value.globalY) };
     if (value.type === "down") {
       surface.buttons.add(value.button);
-      surface.window.webContents.focus();
+      surface.window.focusOnWebView();
     }
     if (value.type === "leave") surface.pointerInside = false;
     else if (!surface.pointerInside) surface.pointerInside = true;
@@ -683,7 +694,7 @@ export const startLayerOverlay = Effect.fn("LayerOverlay.start")(function* (
       if (!surface || surface.keyboard === focused) return;
       surface.keyboard = focused;
       send({ msg: "keyboard", id: surface.id, focused });
-      if (focused && !window.isDestroyed()) window.webContents.focus();
+      if (focused && !window.isDestroyed()) window.focusOnWebView();
       updateInteractivity(surface);
     },
     setInteractive(window, interactive) {
