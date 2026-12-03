@@ -58,7 +58,13 @@ PanelWindow {
 
   function show(message) {
     const target = loadIndex === 0 ? first : second
+    const scaleX = message.imageWidth > 0 ? placeWidth / message.imageWidth : 1
+    const scaleY = message.imageHeight > 0 ? placeHeight / message.imageHeight : 1
     target.frameSeq = message.seq
+    target.boxX = message.x * scaleX
+    target.boxY = message.y * scaleY
+    target.boxWidth = message.width * scaleX
+    target.boxHeight = message.height * scaleY
     target.source = "file://" + message.path + "?" + message.seq
   }
 
@@ -246,10 +252,14 @@ PanelWindow {
     Image {
       id: first
       property int frameSeq: -1
-      x: win.offsetX
-      y: win.offsetY
-      width: win.placeWidth
-      height: win.placeHeight
+      property real boxX: 0
+      property real boxY: 0
+      property real boxWidth: win.placeWidth
+      property real boxHeight: win.placeHeight
+      x: win.offsetX + boxX
+      y: win.offsetY + boxY
+      width: boxWidth
+      height: boxHeight
       cache: false
       asynchronous: true
       smooth: false
@@ -260,10 +270,14 @@ PanelWindow {
     Image {
       id: second
       property int frameSeq: -1
-      x: win.offsetX
-      y: win.offsetY
-      width: win.placeWidth
-      height: win.placeHeight
+      property real boxX: 0
+      property real boxY: 0
+      property real boxWidth: win.placeWidth
+      property real boxHeight: win.placeHeight
+      x: win.offsetX + boxX
+      y: win.offsetY + boxY
+      width: boxWidth
+      height: boxHeight
       cache: false
       asynchronous: true
       smooth: false

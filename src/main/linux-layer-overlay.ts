@@ -30,6 +30,8 @@ const KILL_DELAY_MS = 1_500;
 const BMP_HEADER_SIZE = 124;
 const BMP_FILE_HEADER_SIZE = 14;
 const BYTES_PER_PIXEL = 4;
+const ALPHA_SHIFT = 24;
+const CROP_AREA_DIVISOR = 2;
 const APPIMAGE_VARIABLES = [
   "LD_LIBRARY_PATH",
   "LD_PRELOAD",
@@ -98,8 +100,12 @@ interface FrameMessage {
   id: string;
   path: string;
   seq: number;
+  x: number;
+  y: number;
   width: number;
   height: number;
+  imageWidth: number;
+  imageHeight: number;
 }
 
 type OutgoingMessage =
@@ -165,27 +171,76 @@ function passiveRate(refreshRate: number): number {
   return Math.min(PASSIVE_FPS, interactiveRate(refreshRate));
 }
 
-function unpremultiplyInto(target: Buffer, offset: number, source: Buffer): void {
-  for (let index = 0; index < source.length; index += BYTES_PER_PIXEL) {
-    const alpha = source[index + 3] ?? 0;
-    const at = offset + index;
-    if (alpha === 0 || alpha === 255) {
-      target[at] = source[index] ?? 0;
-      target[at + 1] = source[index + 1] ?? 0;
-      target[at + 2] = source[index + 2] ?? 0;
-      target[at + 3] = alpha;
-      continue;
-    }
-    target[at] = Math.min(255, Math.round(((source[index] ?? 0) * 255) / alpha));
-    target[at + 1] = Math.min(255, Math.round(((source[index + 1] ?? 0) * 255) / alpha));
-    target[at + 2] = Math.min(255, Math.round(((source[index + 2] ?? 0) * 255) / alpha));
-    target[at + 3] = alpha;
-  }
+interface PixelBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
-function encodeBmp(bitmap: Buffer, width: number, height: number): Buffer {
+function pixelWords(bitmap: Buffer): Uint32Array {
+  if (bitmap.byteOffset % BYTES_PER_PIXEL === 0) {
+    return new Uint32Array(bitmap.buffer, bitmap.byteOffset, bitmap.length / BYTES_PER_PIXEL);
+  }
+  return new Uint32Array(bitmap.buffer.slice(bitmap.byteOffset, bitmap.byteOffset + bitmap.length));
+}
+
+function visibleBox(pixels: Uint32Array, width: number, height: number): PixelBox | null {
+  let left = width;
+  let right = -1;
+  let top = -1;
+  let bottom = -1;
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    let first = -1;
+    let last = -1;
+    for (let x = 0; x < width; x++) {
+      if ((pixels[row + x] ?? 0) >>> ALPHA_SHIFT === 0) continue;
+      if (first === -1) first = x;
+      last = x;
+    }
+    if (first === -1) continue;
+    if (top === -1) top = y;
+    bottom = y;
+    if (first < left) left = first;
+    if (last > right) right = last;
+  }
+  if (top === -1) return null;
+  return { x: left, y: top, width: right - left + 1, height: bottom - top + 1 };
+}
+
+function frameBox(pixels: Uint32Array, width: number, height: number): PixelBox {
+  const whole = { x: 0, y: 0, width, height };
+  const box = visibleBox(pixels, width, height);
+  if (!box || box.width * box.height * CROP_AREA_DIVISOR > width * height) return whole;
+  return box;
+}
+
+function unpremultiplyBox(source: Uint32Array, imageWidth: number, box: PixelBox): Uint32Array {
+  const target = new Uint32Array(box.width * box.height);
+  let at = 0;
+  for (let y = box.y; y < box.y + box.height; y++) {
+    const row = y * imageWidth + box.x;
+    for (let x = 0; x < box.width; x++) {
+      const word = source[row + x] ?? 0;
+      const alpha = word >>> ALPHA_SHIFT;
+      if (alpha === 0 || alpha === 255) {
+        target[at++] = word;
+        continue;
+      }
+      const blue = Math.min(255, Math.round(((word & 255) * 255) / alpha));
+      const green = Math.min(255, Math.round((((word >>> 8) & 255) * 255) / alpha));
+      const red = Math.min(255, Math.round((((word >>> 16) & 255) * 255) / alpha));
+      target[at++] = (alpha << ALPHA_SHIFT) | (red << 16) | (green << 8) | blue;
+    }
+  }
+  return target;
+}
+
+function encodeBmp(pixels: Uint32Array, width: number, height: number): Buffer {
   const pixelOffset = BMP_FILE_HEADER_SIZE + BMP_HEADER_SIZE;
-  const output = Buffer.alloc(pixelOffset + bitmap.length);
+  const dataLength = pixels.length * BYTES_PER_PIXEL;
+  const output = Buffer.alloc(pixelOffset + dataLength);
   output.write("BM");
   output.writeUInt32LE(output.length, 2);
   output.writeUInt32LE(pixelOffset, 10);
@@ -195,14 +250,14 @@ function encodeBmp(bitmap: Buffer, width: number, height: number): Buffer {
   output.writeUInt16LE(1, 26);
   output.writeUInt16LE(32, 28);
   output.writeUInt32LE(3, 30);
-  output.writeUInt32LE(bitmap.length, 34);
+  output.writeUInt32LE(dataLength, 34);
   output.writeUInt32LE(0x00ff0000, 54);
   output.writeUInt32LE(0x0000ff00, 58);
   output.writeUInt32LE(0x000000ff, 62);
   output.writeUInt32LE(0xff000000, 66);
   output.write("BGRs", 70, "latin1");
   output.writeUInt32LE(4, 122);
-  unpremultiplyInto(output, pixelOffset, bitmap);
+  output.set(new Uint8Array(pixels.buffer, pixels.byteOffset, dataLength), pixelOffset);
   return output;
 }
 
@@ -511,9 +566,22 @@ export const startLayerOverlay = Effect.fn("LayerOverlay.start")(function* (
       const sequence = surface.frameCount++;
       const path = join(directory, `${surface.id}-${sequence % FRAME_NAME_COUNT}.bmp`);
       const temporaryPath = join(directory, `${surface.id}.tmp`);
-      writeFileSync(temporaryPath, encodeBmp(bitmap, size.width, size.height));
+      const pixels = pixelWords(bitmap);
+      const box = frameBox(pixels, size.width, size.height);
+      writeFileSync(temporaryPath, encodeBmp(unpremultiplyBox(pixels, size.width, box), box.width, box.height));
       renameSync(temporaryPath, path);
-      surface.frame = { msg: "frame", id: surface.id, path, seq: sequence, width: size.width, height: size.height };
+      surface.frame = {
+        msg: "frame",
+        id: surface.id,
+        path,
+        seq: sequence,
+        x: box.x,
+        y: box.y,
+        width: box.width,
+        height: box.height,
+        imageWidth: size.width,
+        imageHeight: size.height,
+      };
       send(surface.frame);
     } catch (error) {
       logger.warn("Could not write a layer overlay frame:", toLogValue(error));
