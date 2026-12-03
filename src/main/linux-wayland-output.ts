@@ -9,6 +9,7 @@ import { createOpenBotLogger, toLogValue } from "@openbot/logging";
 import { Effect, Option, Schema } from "effect";
 import { app } from "electron";
 import { relaunchApp } from "./linux-appimage-relaunch";
+import { quickshellExecutable } from "./linux-layer-overlay";
 import { onNiriDesktop } from "./linux-tiling-desktop";
 import { x11CompositorRunning } from "./linux-x11-activation";
 
@@ -175,8 +176,19 @@ export function x11OverlaysShow(): boolean {
   return usesX11Windows() && !onNiriDesktop(process.env);
 }
 
-export function aboveAppsWindowKind(server: boolean): "panel" | "tool" | "x11" | null {
+export function layerOverlayChosen(environment: NodeJS.ProcessEnv): boolean {
+  return (
+    process.platform === "linux" &&
+    runsOnWayland() &&
+    Boolean(environment.HYPRLAND_INSTANCE_SIGNATURE) &&
+    environment.OPENBOT_LAYER_OVERLAY !== "0" &&
+    quickshellExecutable(environment) !== null
+  );
+}
+
+export function aboveAppsWindowKind(server: boolean): "panel" | "tool" | "x11" | "layer" | null {
   if (server) return null;
+  if (layerOverlayChosen(process.env)) return "layer";
   if (process.platform === "darwin") return "panel";
   if (process.platform === "win32") return "tool";
   return x11OverlaysShow() ? "x11" : null;
@@ -184,6 +196,7 @@ export function aboveAppsWindowKind(server: boolean): "panel" | "tool" | "x11" |
 
 export function aboveAppsScreenSupport(): AboveAppsSupport | undefined {
   if (process.platform !== "linux") return undefined;
+  if (layerOverlayChosen(process.env)) return "layer";
   if (onNiriDesktop(process.env)) return "unsupported";
   if (usesX11Windows()) return onXWayland() || x11CompositorRunning() ? undefined : "no-compositor";
   return app.isPackaged && process.env.DISPLAY && runsOnWayland() ? "restart" : "unsupported";
@@ -230,7 +243,8 @@ export const setAboveAppsXWayland = Effect.fn("setAboveAppsXWayland")(function* 
     });
     return;
   }
-  if (aboveAppsScreenSupport() !== "restart") return yield* keepAboveAppsXWayland(userDataPath, feature);
+  const support = aboveAppsScreenSupport();
+  if (support !== "restart" && support !== "layer") return yield* keepAboveAppsXWayland(userDataPath, feature);
   yield* Effect.tryPromise({
     try: async () => {
       await writeFile(file, "");
@@ -239,6 +253,7 @@ export const setAboveAppsXWayland = Effect.fn("setAboveAppsXWayland")(function* 
     },
     catch: (cause) => new AboveAppsXWaylandFailure({ cause }),
   });
+  if (support === "layer") return;
   logger.info(`The ${feature} shows above other apps, so OpenBot starts again on XWayland.`);
   relaunchApp(app, process.argv.slice(1));
   app.quit();
@@ -250,6 +265,7 @@ export const restartOnXWaylandForAboveApps = Effect.fn("restartOnXWaylandForAbov
 ) {
   if (process.platform !== "linux" || !runsOnWayland() || !environment.DISPLAY || onNiriDesktop(environment))
     return false;
+  if (layerOverlayChosen(environment)) return false;
   if (!aboveAppsXWaylandChosen(userDataPath)) return false;
   if (launcherPlatform(process.argv) !== null && !existsSync(join(userDataPath, ABOVE_APPS_OVER_LAUNCHER_FILE)))
     return false;

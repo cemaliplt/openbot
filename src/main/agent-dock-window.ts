@@ -20,6 +20,7 @@ import { createOpenBotLogger, type Logger, toLogValue } from "@openbot/logging";
 import { Deferred, Effect, Schema, Semaphore } from "effect";
 import type { BrowserWindow, Display, Rectangle, Screen } from "electron";
 import { causeHelpers } from "../backend/effect-boundary";
+import type { LayerOverlay } from "./linux-layer-overlay";
 import { forceActivateX11Window } from "./linux-x11-activation";
 import { keepPanelStationary } from "./mac-panel-activation";
 import { letPointerThrough, type PointerForwardingGate } from "./pointer-forwarding-gate";
@@ -41,7 +42,7 @@ export class AgentDockFailed extends Schema.TaggedError<AgentDockFailed>()("Agen
 
 export const { rewrap: toAgentDockFailed } = causeHelpers(AgentDockFailed);
 
-type AgentDockWindowKind = "panel" | "tool" | "x11";
+type AgentDockWindowKind = "panel" | "tool" | "x11" | "layer";
 
 export interface AgentDockWindowControllerOptions {
   windowKind: AgentDockWindowKind | null;
@@ -53,6 +54,7 @@ export interface AgentDockWindowControllerOptions {
   presentMainWindow: (window: BrowserWindow) => void;
   sendMessage: (action: AgentDockSendAction) => Effect.Effect<void, AgentDockFailed>;
   pointerForwarding?: PointerForwardingGate | null;
+  layerOverlay?: LayerOverlay;
   topmost?: WindowsTopmostKeeper | null;
   logger?: Logger;
 }
@@ -175,12 +177,17 @@ export class AgentDockWindowController {
     if (!entry) return;
     const { window } = entry;
     entry.interactive = input.interactive;
-    if (this.#options.windowKind !== "x11") this.#letPointerThrough(entry);
+    if (this.#options.windowKind !== "x11" && this.#options.windowKind !== "layer") this.#letPointerThrough(entry);
     const keyboard = input.keyboard === true;
-    window.setFocusable(keyboard);
-    if (keyboard && !entry.keyboard && !window.isFocused()) {
-      window.focus();
-      if (this.#options.windowKind === "x11") forceActivateX11Window(window);
+    if (this.#options.windowKind === "layer") {
+      this.#options.layerOverlay?.setKeyboardFocus(window, keyboard);
+      this.#options.layerOverlay?.setInteractive(window, input.interactive);
+    } else {
+      window.setFocusable(keyboard);
+      if (keyboard && !entry.keyboard && !window.isFocused()) {
+        window.focus();
+        if (this.#options.windowKind === "x11") forceActivateX11Window(window);
+      }
     }
     entry.keyboard = keyboard;
   }
@@ -212,6 +219,10 @@ export class AgentDockWindowController {
   #applyShape(entry: DockWindow): void {
     if (!entry.shape) return;
     const rects = entry.shape.map((rect) => zoomedRect(rect, this.#zoom()));
+    if (this.#options.windowKind === "layer") {
+      this.#options.layerOverlay?.setInputRegion(entry.window, rects);
+      return;
+    }
     if (this.#options.windowKind === "x11") entry.window.setShape(rects);
     if (this.#options.windowKind !== "tool") return;
     if (rects.length > 0) entry.window.setShape(rects);
@@ -376,7 +387,10 @@ export class AgentDockWindowController {
           }
           this.#windows = this.#liveWindows();
           if (this.#presentation === null) {
-            for (const { window } of this.#windows) window.hide();
+            for (const { window } of this.#windows) {
+              if (this.#options.windowKind === "layer") this.#options.layerOverlay?.setVisible(window, false);
+              else window.hide();
+            }
             return Effect.void;
           }
           const targets = this.#targetDisplays();
@@ -393,7 +407,7 @@ export class AgentDockWindowController {
             this.#applyZoom(current);
             const bounds = this.#placedBounds(current, display);
             if (!isDeepStrictEqual(current.window.getBounds(), bounds)) current.window.setBounds(bounds, false);
-            if (!current.window.isVisible()) this.#show(current.window);
+            if (this.#options.windowKind === "layer" || !current.window.isVisible()) this.#show(current.window);
           }
           for (const entry of spare) this.#closeWindow(entry.window);
           return Effect.forEach(opens, (display) =>
@@ -418,7 +432,9 @@ export class AgentDockWindowController {
         this.#windows.push(entry);
         const owned = () => this.#windows.includes(entry) && !window.isDestroyed();
         window.setHasShadow(false);
-        window.setAlwaysOnTop(true, this.#options.windowKind === "panel" ? "floating" : "normal");
+        if (this.#options.windowKind !== "layer")
+          window.setAlwaysOnTop(true, this.#options.windowKind === "panel" ? "floating" : "normal");
+        if (this.#options.windowKind === "layer") this.#options.layerOverlay?.attach(window, "dock");
         this.#options.topmost?.keep(window);
         if (this.#options.windowKind === "panel") {
           window.excludedFromShownWindowsMenu = true;
@@ -429,10 +445,10 @@ export class AgentDockWindowController {
         }
         if (this.#options.windowKind === "x11") {
           window.setShape([]);
-        } else {
+        } else if (this.#options.windowKind !== "layer") {
           letPointerThrough(this.#options.pointerForwarding, window, true);
         }
-        window.setFocusable(false);
+        if (this.#options.windowKind !== "layer") window.setFocusable(false);
         window.webContents.on("did-navigate", () => {
           if (owned()) this.#applyZoom(entry);
         });
@@ -461,6 +477,7 @@ export class AgentDockWindowController {
           if (x !== expected.x || y !== expected.y) window.setBounds(expected, false);
         });
         window.on("closed", () => {
+          this.#options.layerOverlay?.detach(window);
           this.#forget(window);
         });
         return window;
@@ -485,6 +502,10 @@ export class AgentDockWindowController {
   }
 
   #show(window: BrowserWindow): void {
+    if (this.#options.windowKind === "layer") {
+      this.#options.layerOverlay?.setVisible(window, true);
+      return;
+    }
     window.showInactive();
     if (this.#options.windowKind === "x11") window.setVisibleOnAllWorkspaces(true);
   }

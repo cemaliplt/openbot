@@ -28,7 +28,7 @@ export function XWaylandRestartRow(props: {
   }
   const text = (): RowText | undefined => {
     const support = props.support;
-    if (support === undefined) return undefined;
+    if (support === undefined || support === "layer") return undefined;
     if (support === "no-compositor") return props.keys.noCompositor;
     return {
       title: props.keys.title,

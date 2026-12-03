@@ -107,7 +107,7 @@ export function useAgentDockPlacement(): () => AgentDockPlacement | null {
     const info = platform.appInfo();
     if (!info || !preference().shown) return null;
     const placement = preference().placement;
-    return placement === "screen" && info.aboveAppsSupport ? "window" : placement;
+    return placement === "screen" && info.aboveAppsSupport && info.aboveAppsSupport !== "layer" ? "window" : placement;
   };
 }
 

@@ -56,7 +56,7 @@ import { ANALYTICS_GENERATIONS, openPanelTransport, ReportQueue } from "@openbot
 import { fileReportStorage } from "@openbot/telemetry/node";
 import { makeWASocket } from "@openbot/whatsapp/baileys";
 import { makeOpenBotSignalRepository } from "@openbot/whatsapp/signal-repository";
-import { Effect, Fiber, ManagedRuntime, Schema } from "effect";
+import { Effect, Exit, Fiber, ManagedRuntime, Schema, Scope } from "effect";
 import {
   app,
   autoUpdater,
@@ -321,6 +321,7 @@ import { LicenseDesktopService } from "./license-service";
 import { LinkAccountService } from "./link-account-service";
 import { LinkAccountStore } from "./link-account-store";
 import { relaunchApp } from "./linux-appimage-relaunch";
+import { layerOverlayResourceDirectory, quickshellExecutable, startLayerOverlay } from "./linux-layer-overlay";
 import {
   aboveAppsWindowKind,
   ozonePlatformArguments,
@@ -637,6 +638,7 @@ const TEARDOWN_ORDER = {
   computerUsePermissionHelp: 19,
   dynamicIsland: 20,
   agentDock: 20.5,
+  layerOverlay: 20.6,
   agentTerminals: 20.75,
   machineAlerts: 21,
   themePalettes: 22,
@@ -1147,13 +1149,29 @@ export async function createApplicationServices({
   const pointerForwarding =
     windowKind === "tool" ? new PointerForwardingGate(() => screen.getCursorScreenPoint()) : null;
   const topmost = windowKind === "tool" ? new WindowsTopmostKeeper() : null;
+  const layerExecutable = windowKind === "layer" ? quickshellExecutable(process.env) : null;
+  const layerScope = layerExecutable ? Scope.makeUnsafe() : null;
+  const layerOverlay =
+    layerExecutable && layerScope
+      ? await Effect.runPromise(
+          startLayerOverlay(
+            layerExecutable,
+            layerOverlayResourceDirectory(process.resourcesPath, app.isPackaged, app.getAppPath()),
+          ).pipe(Scope.provide(layerScope)),
+        )
+      : undefined;
+  if (layerScope) {
+    teardown.push(TEARDOWN_ORDER.layerOverlay, "the layer overlay", () =>
+      Effect.runPromise(Scope.close(layerScope, Exit.void)),
+    );
+  }
   const dynamicIsland = new DynamicIslandWindowController({
     windowKind,
     preferencePath: join(app.getPath("userData"), DYNAMIC_ISLAND_PREFERENCE_FILE),
     ...(process.env.ELECTRON_RENDERER_URL
       ? { defaultPreference: { ...DEFAULT_DYNAMIC_ISLAND_PREFERENCE, enabled: false } }
       : {}),
-    createWindow: createDynamicIslandWindow,
+    createWindow: (bounds, display) => createDynamicIslandWindow(bounds, display, windowKind === "layer"),
     loadWindow: (window, display) => loadDynamicIslandRenderer(window, display, appVariant),
     getDisplays: () => screen.getAllDisplays(),
     getPrimaryDisplay: () => screen.getPrimaryDisplay(),
@@ -1179,6 +1197,7 @@ export async function createApplicationServices({
         },
       ]).popup({ window }),
     pointerForwarding,
+    ...(layerOverlay ? { layerOverlay } : {}),
     topmost,
     performCriticalAction: (action) =>
       Effect.suspend(() => {
@@ -1198,13 +1217,21 @@ export async function createApplicationServices({
   teardown.push(TEARDOWN_ORDER.dynamicIsland, "the Dynamic Island", () => dynamicIsland.destroy());
   const agentDock = new AgentDockWindowController({
     windowKind,
-    createWindow: createAgentDockWindow,
+    createWindow: (bounds) => createAgentDockWindow(bounds, windowKind === "layer"),
     loadWindow: loadAgentDockRenderer,
-    screen,
+    screen: layerOverlay
+      ? {
+          getAllDisplays: () => screen.getAllDisplays(),
+          getPrimaryDisplay: () => screen.getPrimaryDisplay(),
+          getDisplayMatching: (rect) => screen.getDisplayMatching(rect),
+          getCursorScreenPoint: () => layerOverlay.cursorScreenPoint(),
+        }
+      : screen,
     getMainWindow: windows.getMainWindow,
     ensureMainWindow: windows.ensureMainWindow,
     presentMainWindow: showMainWindow,
     pointerForwarding,
+    ...(layerOverlay ? { layerOverlay } : {}),
     topmost,
     sendMessage: (action) =>
       Effect.suspend(() => {

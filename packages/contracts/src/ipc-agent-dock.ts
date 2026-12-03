@@ -303,7 +303,7 @@ export type AgentDockAction =
   | { type: "open-settings" }
   | { type: "hide" };
 
-export type AboveAppsSupport = "restart" | "unsupported" | "no-compositor";
+export type AboveAppsSupport = "restart" | "unsupported" | "no-compositor" | "layer";
 
 export interface SetAgentDockXWaylandInput {
   enabled: boolean;

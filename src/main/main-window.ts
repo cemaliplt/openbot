@@ -700,14 +700,14 @@ function x11AboveAppsWindowType(): "splash" | "dock" {
   return process.env.HYPRLAND_INSTANCE_SIGNATURE ? "splash" : "dock";
 }
 
-export function createDynamicIslandWindow(bounds: Rectangle, _display: Display): BrowserWindow {
+export function createDynamicIslandWindow(bounds: Rectangle, _display: Display, layer = false): BrowserWindow {
   const x11 = process.platform === "linux";
   const window = new BrowserWindow({
     ...bounds,
     show: false,
     transparent: true,
     frame: false,
-    alwaysOnTop: true,
+    alwaysOnTop: !layer,
     focusable: x11,
     hiddenInMissionControl: true,
     resizable: false,
@@ -718,7 +718,7 @@ export function createDynamicIslandWindow(bounds: Rectangle, _display: Display):
     enableLargerThanScreen: true,
     hasShadow: false,
     skipTaskbar: true,
-    type: process.platform === "darwin" ? "panel" : x11 ? x11AboveAppsWindowType() : "toolbar",
+    ...(layer ? {} : { type: process.platform === "darwin" ? "panel" : x11 ? x11AboveAppsWindowType() : "toolbar" }),
     backgroundColor: "#00000000",
     webPreferences: {
       preload: join(__dirname, "../preload/index.cjs"),
@@ -727,11 +727,12 @@ export function createDynamicIslandWindow(bounds: Rectangle, _display: Display):
       sandbox: true,
       nodeIntegration: false,
       webSecurity: true,
+      ...(layer ? { offscreen: true } : {}),
     },
   });
   preventPanelActivation(window);
   hidePanelFromWindowSwitchers(window);
-  keepOverlayOnAllHyprlandWorkspaces(window, process.env);
+  if (!layer) keepOverlayOnAllHyprlandWorkspaces(window, process.env);
   window.webContents.setZoomMode("isolated");
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   window.webContents.on("will-navigate", (event, targetUrl) => {
@@ -740,14 +741,14 @@ export function createDynamicIslandWindow(bounds: Rectangle, _display: Display):
   return window;
 }
 
-export function createAgentDockWindow(bounds: Rectangle): BrowserWindow {
+export function createAgentDockWindow(bounds: Rectangle, layer = false): BrowserWindow {
   const x11 = process.platform === "linux";
   const window = new BrowserWindow({
     ...bounds,
     show: false,
     transparent: true,
     frame: false,
-    alwaysOnTop: true,
+    alwaysOnTop: !layer,
     focusable: x11,
     hiddenInMissionControl: true,
     resizable: false,
@@ -757,7 +758,7 @@ export function createAgentDockWindow(bounds: Rectangle): BrowserWindow {
     fullscreenable: false,
     hasShadow: false,
     skipTaskbar: true,
-    type: process.platform === "darwin" ? "panel" : x11 ? x11AboveAppsWindowType() : "toolbar",
+    ...(layer ? {} : { type: process.platform === "darwin" ? "panel" : x11 ? x11AboveAppsWindowType() : "toolbar" }),
     backgroundColor: "#00000000",
     webPreferences: {
       preload: join(__dirname, "../preload/index.cjs"),
@@ -766,12 +767,13 @@ export function createAgentDockWindow(bounds: Rectangle): BrowserWindow {
       sandbox: true,
       nodeIntegration: false,
       webSecurity: true,
+      ...(layer ? { offscreen: true } : {}),
     },
   });
   preventPanelActivation(window);
   hidePanelFromWindowSwitchers(window);
   keepPanelThroughAppHide(window);
-  keepOverlayOnAllHyprlandWorkspaces(window, process.env);
+  if (!layer) keepOverlayOnAllHyprlandWorkspaces(window, process.env);
   window.webContents.setZoomMode("isolated");
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   window.webContents.on("will-navigate", (event, targetUrl) => {

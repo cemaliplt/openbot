@@ -19,6 +19,7 @@ import type { BrowserWindow, Display, Rectangle } from "electron";
 import { causeHelpers } from "../backend/effect-boundary";
 import type { CriticalAction } from "./dynamic-island-actions";
 import { readDynamicIslandPreference, writeDynamicIslandPreference } from "./dynamic-island-preference-store";
+import type { LayerOverlay } from "./linux-layer-overlay";
 import { forceActivateX11Window } from "./linux-x11-activation";
 import { keepPanelStationary } from "./mac-panel-activation";
 import { letPointerThrough, type PointerForwardingGate } from "./pointer-forwarding-gate";
@@ -46,7 +47,7 @@ export class DynamicIslandFailed extends Schema.TaggedError<DynamicIslandFailed>
 
 export const { rewrap: toDynamicIslandFailed } = causeHelpers(DynamicIslandFailed);
 
-type DynamicIslandWindowKind = "panel" | "tool" | "x11";
+type DynamicIslandWindowKind = "panel" | "tool" | "x11" | "layer";
 
 export interface DynamicIslandWindowControllerOptions {
   windowKind: DynamicIslandWindowKind | null;
@@ -64,6 +65,7 @@ export interface DynamicIslandWindowControllerOptions {
   performCriticalAction: (action: CriticalAction) => Effect.Effect<void, DynamicIslandFailed>;
   showContextMenu?: (window: BrowserWindow) => void;
   pointerForwarding?: PointerForwardingGate | null;
+  layerOverlay?: LayerOverlay;
   topmost?: WindowsTopmostKeeper | null;
   logger?: Logger;
 }
@@ -179,7 +181,8 @@ export class DynamicIslandWindowController {
     this.#cancelCollapse(displayId);
     if (interactive && bounds) window.setBounds(bounds, false);
     if (this.#options.windowKind === "x11") this.#applyShape(displayId, window);
-    else letPointerThrough(this.#options.pointerForwarding, window, !interactive);
+    else if (this.#options.windowKind !== "layer")
+      letPointerThrough(this.#options.pointerForwarding, window, !interactive);
     const wantsKeyboard = interactive && keyboard;
     if (wantsKeyboard && this.#options.windowKind === "panel" && !this.#keyboardReturn.has(displayId)) {
       const focused = this.#options.getFocusedWindow();
@@ -188,10 +191,15 @@ export class DynamicIslandWindowController {
     }
     const keyboardReturn = interactive ? undefined : this.#keyboardReturn.get(displayId);
     if (!interactive) this.#keyboardReturn.delete(displayId);
-    window.setFocusable(wantsKeyboard);
-    if (wantsKeyboard && !window.isFocused()) {
-      window.focus();
-      if (this.#options.windowKind === "x11") forceActivateX11Window(window);
+    if (this.#options.windowKind === "layer") {
+      this.#options.layerOverlay?.setKeyboardFocus(window, wantsKeyboard);
+      this.#options.layerOverlay?.setInteractive(window, interactive);
+    } else {
+      window.setFocusable(wantsKeyboard);
+      if (wantsKeyboard && !window.isFocused()) {
+        window.focus();
+        if (this.#options.windowKind === "x11") forceActivateX11Window(window);
+      }
     }
     if (!interactive && bounds) this.#scheduleCollapse(displayId, window);
     if (
@@ -221,14 +229,15 @@ export class DynamicIslandWindowController {
   }
 
   setInputRegion(rendererId: number, rects: AgentDockInputRect[]): void {
-    if (this.#options.windowKind !== "x11") return;
+    if (this.#options.windowKind !== "x11" && this.#options.windowKind !== "layer") return;
     const entry = [...this.#windows].find(
       ([, candidate]) => !candidate.isDestroyed() && candidate.webContents.id === rendererId,
     );
     if (!entry) return;
     const [displayId, window] = entry;
     this.#inputRegions.set(displayId, rects);
-    this.#applyShape(displayId, window);
+    if (this.#options.windowKind === "layer") this.#options.layerOverlay?.setInputRegion(window, rects);
+    else this.#applyShape(displayId, window);
   }
 
   #applyShape(displayId: number, window: BrowserWindow): void {
@@ -248,7 +257,7 @@ export class DynamicIslandWindowController {
   }
 
   #windowBounds(display: Pick<Display, "bounds" | "internal">, bounds: Rectangle, interactive: boolean): Rectangle {
-    if (interactive || this.#options.windowKind === "x11") return bounds;
+    if (interactive || this.#options.windowKind === "x11" || this.#options.windowKind === "layer") return bounds;
     const compactHeight = dynamicIslandCompactHeight(this.#notchSize(display)?.height, this.#preference.heightPercent);
     return {
       ...bounds,
@@ -393,6 +402,10 @@ export class DynamicIslandWindowController {
   }).bind(this);
 
   #show(window: BrowserWindow): void {
+    if (this.#options.windowKind === "layer") {
+      this.#options.layerOverlay?.setVisible(window, true);
+      return;
+    }
     window.showInactive();
     if (this.#options.windowKind === "x11") window.setVisibleOnAllWorkspaces(true);
   }
@@ -408,7 +421,9 @@ export class DynamicIslandWindowController {
     const window = this.#options.createWindow(this.#windowBounds(display, bounds, false), display);
     this.#windows.set(display.id, window);
     window.setHasShadow(false);
-    window.setAlwaysOnTop(true, this.#options.windowKind === "panel" ? "status" : "normal");
+    if (this.#options.windowKind !== "layer")
+      window.setAlwaysOnTop(true, this.#options.windowKind === "panel" ? "status" : "normal");
+    if (this.#options.windowKind === "layer") this.#options.layerOverlay?.attach(window, "island");
     this.#options.topmost?.keep(window);
     if (this.#options.windowKind === "panel") {
       window.excludedFromShownWindowsMenu = true;
@@ -422,10 +437,10 @@ export class DynamicIslandWindowController {
     }
     if (this.#options.windowKind === "x11") {
       this.#setShape(window, [], display.scaleFactor);
-    } else {
+    } else if (this.#options.windowKind !== "layer") {
       letPointerThrough(this.#options.pointerForwarding, window, true);
     }
-    window.setFocusable(false);
+    if (this.#options.windowKind !== "layer") window.setFocusable(false);
     window.webContents.on("did-finish-load", () => {
       if (this.#windows.get(display.id) !== window || window.isDestroyed()) return;
       const currentDisplay = this.#options.getDisplays().find((candidate) => candidate.id === display.id) ?? display;
@@ -456,6 +471,7 @@ export class DynamicIslandWindowController {
       window.setBounds(this.#windowBounds(current, bounds, interactive), false);
     });
     window.on("closed", () => {
+      this.#options.layerOverlay?.detach(window);
       if (this.#windows.get(display.id) === window) {
         this.#windows.delete(display.id);
         this.#interactiveDisplays.delete(display.id);

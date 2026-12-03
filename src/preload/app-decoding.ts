@@ -210,7 +210,7 @@ export function decodeAppInfo(value: unknown): AppInfo {
   if (hourCycle !== undefined && !isOneOf(["h12", "h23"] as const, hourCycle)) throw new Error("Invalid hour cycle.");
   if (
     aboveAppsSupport !== undefined &&
-    !isOneOf(["restart", "unsupported", "no-compositor"] as const, aboveAppsSupport)
+    !isOneOf(["restart", "unsupported", "no-compositor", "layer"] as const, aboveAppsSupport)
   )
     throw new Error("Invalid agent dock screen support.");
   if (dynamicIslandUnavailable !== undefined && !isBoolean(dynamicIslandUnavailable))
