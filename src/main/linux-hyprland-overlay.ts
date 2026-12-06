@@ -40,6 +40,10 @@ const BackgroundClient = Schema.Struct({
 
 const decodeBackgroundClients = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Array(BackgroundClient)));
 
+const ActiveWindow = Schema.Struct({ address: Schema.optional(Schema.String) });
+
+const decodeActiveWindow = Schema.decodeUnknownOption(Schema.fromJsonString(ActiveWindow));
+
 const BACKGROUND_PROPS: ReadonlyArray<readonly [string, string]> = [
   ["border_size", "0"],
   ["no_shadow", "1"],
@@ -133,31 +137,34 @@ const keepOverlayClient = Effect.fn("keepOverlayClient")(function* (
   }
 });
 
-function backgroundCommands(target: string, previous: string | null, classicConfig: boolean): string[] {
+function backgroundCommands(target: string, classicConfig: boolean): string[] {
   if (classicConfig)
     return [
       `dispatch setprop ${target} no_focus 1`,
       ...BACKGROUND_PROPS.map(([prop, value]) => `dispatch setprop ${target} ${prop} ${value}`),
       `dispatch resizewindowpixel exact 1 1,${target}`,
-      ...(previous ? [`dispatch focuswindow ${previous}`] : []),
     ];
   return [
     ...BACKGROUND_PROPS.map(([prop, value]) => luaSetCommand(target, prop, value)),
     `dispatch hl.dsp.window.resize({ x = 1, y = 1, window = "${target}" })`,
-    ...(previous ? [`dispatch hl.dsp.focus({ window = "${previous}" })`] : []),
   ];
+}
+
+function focusCommand(previous: string, classicConfig: boolean): string {
+  return classicConfig ? `dispatch focuswindow ${previous}` : `dispatch hl.dsp.focus({ window = "${previous}" })`;
 }
 
 const hideBackgroundClient = Effect.fn("hideBackgroundClient")(function* (
   directory: string,
-  address: string,
+  address: string | null,
   window: BaseWindow,
 ) {
   const clients = decodeBackgroundClients(yield* request(directory, "j/clients"));
   if (Option.isNone(clients) || window.isDestroyed()) return;
+  const title = window.getTitle();
   const client = clients.value.find(
     (candidate) =>
-      candidate.address === address && candidate.pid === process.pid && candidate.title === window.getTitle(),
+      (address === null || candidate.address === address) && candidate.pid === process.pid && candidate.title === title,
   );
   if (!client || !HYPRLAND_ADDRESS.test(client.address)) return;
   const target = `address:${client.address}`;
@@ -176,36 +183,49 @@ const hideBackgroundClient = Effect.fn("hideBackgroundClient")(function* (
   const probeAnswer = (yield* request(directory, probe)).trim();
   const classicConfig = probeAnswer === CLASSIC_CONFIG_ANSWER;
   if (!classicConfig && !accepted(probeAnswer)) logger.warn(`Hyprland refused "${probe}":`, probeAnswer);
-  const commands = backgroundCommands(target, previous ? `address:${previous.address}` : null, classicConfig);
-  for (const command of commands) {
+  for (const command of backgroundCommands(target, classicConfig)) {
     const answer = (yield* request(directory, command)).trim();
     if (!accepted(answer)) logger.warn(`Hyprland refused "${command}":`, answer);
   }
+  if (!previous) return;
+  // The user may have clicked elsewhere while the commands ran: hand the focus back only if the
+  // background window still has it.
+  const active = decodeActiveWindow(yield* request(directory, "j/activewindow"));
+  if (Option.isNone(active) || active.value.address !== client.address) return;
+  const command = focusCommand(`address:${previous.address}`, classicConfig);
+  const answer = (yield* request(directory, command)).trim();
+  if (!accepted(answer)) logger.warn(`Hyprland refused "${command}":`, answer);
 });
 
 function watchOpenWindows(
   window: BaseWindow,
   environment: NodeJS.ProcessEnv,
-  onOpen: (directory: string, address: string) => Effect.Effect<void, HyprlandRequestFailure>,
+  onOpen: (directory: string, address: string | null) => Effect.Effect<void, HyprlandRequestFailure>,
   failure: string,
+  scanOnConnect = false,
 ): void {
   const directory = hyprlandDirectory(environment);
   if (process.platform !== "linux" || !directory) return;
   let pending = "";
   const events = createConnection(join(directory, ".socket2.sock"));
   events.on("error", (error) => logger.warn("Could not read the Hyprland window events:", toLogValue(error)));
+  const run = (address: string | null) =>
+    Effect.runFork(
+      onOpen(directory, address).pipe(
+        oneAtATime.withPermits(1),
+        Effect.catch((error) => Effect.sync(() => logger.warn(failure, toLogValue(error.cause)))),
+      ),
+    );
+  // The window may have opened before this socket connected, so its openwindow event was missed.
+  // Once connected, look at the windows that are already open.
+  if (scanOnConnect) events.on("connect", () => run(null));
   events.on("data", (chunk: Buffer) => {
     const lines = (pending + chunk.toString("utf8")).split("\n");
     pending = lines.pop() ?? "";
     for (const line of lines) {
       if (!line.startsWith(OPEN_WINDOW_EVENT)) continue;
       const address = `0x${line.slice(OPEN_WINDOW_EVENT.length).split(",", 1)[0]}`;
-      Effect.runFork(
-        onOpen(directory, address).pipe(
-          oneAtATime.withPermits(1),
-          Effect.catch((error) => Effect.sync(() => logger.warn(failure, toLogValue(error.cause)))),
-        ),
-      );
+      run(address);
     }
   });
   window.once("closed", () => events.destroy());
@@ -215,7 +235,7 @@ export function keepOverlayOnAllHyprlandWorkspaces(window: BrowserWindow, enviro
   watchOpenWindows(
     window,
     environment,
-    (directory, address) => keepOverlayClient(directory, address, window),
+    (directory, address) => (address === null ? Effect.void : keepOverlayClient(directory, address, window)),
     "Could not keep the window on all Hyprland workspaces:",
   );
 }
@@ -226,5 +246,6 @@ export function hideBackgroundWindowOnHyprland(window: BaseWindow, environment: 
     environment,
     (directory, address) => hideBackgroundClient(directory, address, window),
     "Could not hide the background window on Hyprland:",
+    true,
   );
 }

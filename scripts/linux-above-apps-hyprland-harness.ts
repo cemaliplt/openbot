@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { Effect } from "effect";
 import { app, BaseWindow, BrowserWindow } from "electron";
+import { BACKGROUND_WINDOW_TITLE } from "../src/backend/background-window-title";
 import { hideBackgroundWindowOnHyprland, keepOverlayOnAllHyprlandWorkspaces } from "../src/main/linux-hyprland-overlay";
 import {
   keepAboveAppsXWayland,
@@ -62,10 +63,10 @@ async function showOverlay(): Promise<void> {
   });
 }
 
-async function showBackground(): Promise<void> {
+async function showBackground(openedBeforeWatching: boolean): Promise<void> {
   await app.whenReady();
   const window = new BaseWindow({
-    title: "OpenBot background",
+    title: BACKGROUND_WINDOW_TITLE,
     width: 1,
     height: 1,
     show: false,
@@ -73,15 +74,24 @@ async function showBackground(): Promise<void> {
     frame: false,
     focusable: false,
   });
-  hideBackgroundWindowOnHyprland(window, process.env);
-  window.showInactive();
-  process.stdout.write(`@@shown ${JSON.stringify({ pid: process.pid, width: 1, height: 1 })}\n`);
-  createInterface({ input: process.stdin }).on("close", () => {
+  const lines = createInterface({ input: process.stdin });
+  lines.on("close", () => {
     window.destroy();
     app.exit(0);
   });
+  if (openedBeforeWatching) {
+    // The window opens first and the event connection comes later, as when openwindow fires too early.
+    window.showInactive();
+    process.stdout.write(`@@shown ${JSON.stringify({ pid: process.pid, width: 1, height: 1 })}\n`);
+    lines.once("line", () => hideBackgroundWindowOnHyprland(window, process.env));
+    return;
+  }
+  hideBackgroundWindowOnHyprland(window, process.env);
+  window.showInactive();
+  process.stdout.write(`@@shown ${JSON.stringify({ pid: process.pid, width: 1, height: 1 })}\n`);
 }
 
 if (process.env.OPENBOT_E2E_SCENARIO === "restart") void checkRestart();
-else if (process.env.OPENBOT_E2E_SCENARIO === "background") void showBackground();
+else if (process.env.OPENBOT_E2E_SCENARIO === "background") void showBackground(false);
+else if (process.env.OPENBOT_E2E_SCENARIO === "background-late") void showBackground(true);
 else void showOverlay();

@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { Schema } from "effect";
+import { BACKGROUND_WINDOW_TITLE } from "../src/backend/background-window-title";
 import { withoutElectronRuntimeFlags } from "./electron-spawn-env";
 import { once, until } from "./linux-above-apps-e2e";
 
@@ -19,7 +20,7 @@ const MAIN_WINDOW = "cafe01";
 const OTHER_APP = "beef02";
 const BACKGROUND = "d00d03";
 const STRANGER = "f00d04";
-const BACKGROUND_TITLE = "OpenBot background";
+const BACKGROUND_TITLE = BACKGROUND_WINDOW_TITLE;
 
 const decodeShown = Schema.decodeUnknownSync(
   Schema.fromJsonString(Schema.Struct({ pid: Schema.Number, width: Schema.Number, height: Schema.Number })),
@@ -122,11 +123,13 @@ interface FakeHyprland {
   clients: unknown[];
   refuse: Set<string>;
   config: "lua" | "classic";
+  active: string | null;
   close: () => Promise<void>;
 }
 
 function fakeAnswer(fake: FakeHyprland, text: string): string {
   if (text === "j/clients") return JSON.stringify(fake.clients);
+  if (text === "j/activewindow") return JSON.stringify(fake.active ? { address: fake.active } : {});
   if (fake.refuse.has(text)) return "error: refused by the test";
   const argument = text.slice("dispatch ".length);
   const luaForm = argument.startsWith("hl.dsp.");
@@ -152,6 +155,7 @@ async function startFakeHyprland(directory: string): Promise<FakeHyprland> {
     clients: [],
     refuse: new Set(),
     config: "lua",
+    active: null,
     close: async () => {},
   };
   const commands = createServer((socket) => {
@@ -350,9 +354,12 @@ async function main(): Promise<void> {
 
     fake.config = "lua";
     fake.refuse.clear();
+    const reads = () => fake?.requests.filter((request) => request === "j/clients").length ?? 0;
+    const readsAtStart = reads();
     const background = await startHarness(bundle, environment, runtime, "background");
     children.push(background.process);
     const backgroundEvents = await until(() => fake?.events[1], "the background event connection");
+    await until(() => reads() === readsAtStart + 1, "the client read when the event connection opens");
     const pid = background.shown.pid;
     fake.clients = [
       titledClient(BACKGROUND, pid, BACKGROUND_TITLE, 0),
@@ -360,8 +367,8 @@ async function main(): Promise<void> {
       titledClient(STRANGER, pid + 1, BACKGROUND_TITLE, 2),
       titledClient(MAIN_WINDOW, pid, "OpenBot", 3),
     ];
+    fake.active = `0x${BACKGROUND}`;
     const before = dispatches().length;
-    const reads = () => fake?.requests.filter((request) => request === "j/clients").length ?? 0;
     const readsBefore = reads();
     backgroundEvents.write(
       `openwindow>>${STRANGER},1,other,${BACKGROUND_TITLE}\nopenwindow>>${MAIN_WINDOW},1,openbot,OpenBot\n`,
@@ -392,6 +399,22 @@ async function main(): Promise<void> {
       "the focus does not go back to a window on another workspace",
     );
 
+    fake.clients = [titledClient(BACKGROUND, pid, BACKGROUND_TITLE, 0), titledClient(OTHER_APP, pid + 1, "Other", 1)];
+    fake.active = `0x${OTHER_APP}`;
+    const clickedAwayBefore = dispatches().length;
+    const activeReadsBefore = fake.requests.filter((request) => request === "j/activewindow").length;
+    backgroundEvents.write(`openwindow>>${BACKGROUND},1,openbot,${BACKGROUND_TITLE}\n`);
+    await until(
+      () => fake?.requests.filter((request) => request === "j/activewindow").length === activeReadsBefore + 1,
+      "the active window read before the focus goes back",
+    );
+    await until(() => dispatches().length === clickedAwayBefore + 7, "seven background commands");
+    assert.deepEqual(
+      dispatches().slice(clickedAwayBefore),
+      backgroundLuaCommands(BACKGROUND, OTHER_APP).slice(0, 7),
+      "the focus does not go back when the background window no longer has it",
+    );
+
     fake.config = "classic";
     fake.clients = [titledClient(BACKGROUND, pid, BACKGROUND_TITLE, 1), titledClient(OTHER_APP, pid + 1, "Other", 0)];
     const classicBefore = dispatches().length;
@@ -418,6 +441,32 @@ async function main(): Promise<void> {
       () => fake?.events[1]?.destroyed || fake?.events[1]?.readableEnded,
       "the background event connection to close",
     );
+
+    // The window is already open before the event connection is made, so its openwindow event is
+    // missed. The harness waits for "go" before it starts watching.
+    fake.config = "lua";
+    fake.clients = [];
+    const lateBefore = dispatches().length;
+    const late = await startHarness(bundle, environment, runtime, "background-late");
+    children.push(late.process);
+    fake.clients = [
+      titledClient(BACKGROUND, late.shown.pid, BACKGROUND_TITLE, 0),
+      titledClient(OTHER_APP, late.shown.pid + 1, "Other", 1),
+    ];
+    fake.active = `0x${BACKGROUND}`;
+    assert.equal(fake.events.length, 2, "the late window has no event connection yet");
+    late.process.stdin?.write("go\n");
+    await until(
+      () => dispatches().length === lateBefore + 8,
+      "eight background commands for the window opened earlier",
+    );
+    assert.deepEqual(
+      dispatches().slice(lateBefore),
+      backgroundLuaCommands(BACKGROUND, OTHER_APP),
+      "a window that opened before the event connection is still hidden",
+    );
+    late.process.stdin?.end();
+    assert.equal(await once(late.process), 0);
 
     const report = { launcherOnly, afterRestartClick, requests: fake.requests, passed: true };
     await writeFile(join(OUT, "report.json"), `${JSON.stringify(report, null, 2)}\n`);
